@@ -430,6 +430,7 @@ namespace Text {
             }
         }
         if (k == 0 && c >= 0xFF01 && c <= 0xFF5E) return (u16)(c - 0xFEE0);
+        if (c == 0x00B7) return k == 0 ? 0x30FB : '-';   // · as in "Found bob · You are P2"
         if (k == 0 && c == 0x3000) return ' ';   // the ideographic space
         return 0;
     }

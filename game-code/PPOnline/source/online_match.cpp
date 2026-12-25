@@ -35,6 +35,7 @@
 #include "meter_hud.h"
 #include "online_menu.h"
 #include "ppom.h"
+#include "match_camera.h"
 #include "final_smash.h"
 #include "red_flash.h"
 #include "stage_legal.h"
@@ -48,6 +49,9 @@ extern "C" {
     u8 g_onlineMatchGame = 0;
     // The CSS left for the stage select for Direct's loser's pick.
     u8 g_onlinePickStage = 0;
+    // That stage select closes without a pick: a tournament match's link is gone (OnlineMenu::onMatchState).
+    // It lasts until the stage select is left, whatever the link does meanwhile.
+    u8 g_onlineStageLost = 0;
 }
 
 namespace OnlineMatch {
@@ -215,7 +219,7 @@ namespace OnlineMatch {
     // Options > Screen's setting (gmGlobalRecord, GameGlobal+0x24): bit 0x80 is Wide, all the game reads.
     static const u32 RECORD_SCREEN = 0x838;
     static const u8 SCREEN_WIDE = 0x80;
-    static bool s_standardCamera;   // setupMatch took this machine's camera from 4:3 (afterMatch)
+    static bool s_standardCamera;   // setupMatch or wideForVersus took this machine's camera from 4:3
 
     // Options > Screen > Standard's camera and setting back after an online match, as the menu left
     // them (board card 2484: the menus and the character select were the 16:9 ones pressed into a
@@ -230,6 +234,24 @@ namespace OnlineMatch {
         // camera (match_hud's text is squeezed by it).
         u8* record = gg(0x24);
         if (record) record[RECORD_SCREEN] &= (u8)~SCREEN_WIDE;
+    }
+
+    // The game's camera for match_camera.h.
+    struct GameCamera {
+        void* manager;
+        GameCamera() : manager(((GetCameraManagerFn)CAMERA_MANAGER)()) {}
+        bool ready() const { return manager != NULL; }
+        float aspect() const { return *(const float*)((const u8*)manager + MANAGER_ASPECT); }
+        void set(int standard) { ((SetCameraAspectFn)CAMERA_ASPECT)(manager, standard); }
+    };
+
+    // A cross-play match from Brawl's own Versus menus (a friend's room), which never runs
+    // setupMatch: the same 16:9 camera. restoreStandardCamera puts the player's own back on the
+    // main menu (offMatch).
+    static void wideForVersus()
+    {
+        GameCamera camera;
+        MatchCamera::widen(camera, s_standardCamera, PPOM::g_block.local.crossPlay);
     }
 
     typedef void (*PlaySEFn)(void*, int, int, int, int, int);
@@ -504,6 +526,7 @@ namespace OnlineMatch {
     static void hkMatchPlayers(u8* mm)
     {
         s_origMatchPlayers(mm);
+        wideForVersus();
         if (s_namesFor && mm && mm == gg(0x08)) putNames(*s_namesFor, mm + MM_PLAYERS);
     }
 
@@ -936,7 +959,8 @@ namespace OnlineMatch {
     int afterSelStage(u8* seq)
     {
         if (!g_onlineCss || !g_onlinePickStage) return 0;
-        g_onlinePickStage = 0;
+        const bool lost = g_onlineStageLost;
+        g_onlinePickStage = g_onlineStageLost = 0;
         u8* mgr = sceneManager();
         int code = mgr ? *(int*)(mgr + 0x284) : 0;
         PPOM::g_block.debug.scratch[10] = (PPOM::g_block.debug.scratch[10] & ~0xFF) | 4 | (code << 8);
@@ -947,7 +971,8 @@ namespace OnlineMatch {
             // +0x22); the alternate-stage buttons are the ones held on the pick. Left with B: no
             // pick.
             u8* st = gg(0x14);
-            bool picked = (code == 1 || code == 3) && st;
+            // Closed because the link is gone: no pick either.
+            bool picked = (code == 1 || code == 3) && st && !lost;
             s_pickedStage = picked ? *(u16*)(st + 0x22) : OnlineMatch::PICK_CANCELLED;
             // The held buttons always: Dolphin's host plays them only where the match has
             // alternate stages (Direct, Teams, a room whose ruleset has them on).
@@ -1327,6 +1352,8 @@ namespace OnlineMatch {
     void offMatch()
     {
         s_seen = 0;
+        if (MatchCamera::giveBack(s_standardCamera, PPOM::g_block.local.crossPlay, Online::inScene("muMenuMain")))
+            restoreStandardCamera();
         Online::setRumblePorts(false, 0, 0);
         if (s_inMatch) {
             *(volatile u32*)PPLUS_PAUSE_OFF = 0;
@@ -1379,6 +1406,7 @@ namespace OnlineMatch {
     void tickMatch()
     {
         PPOM::Debug& dbg = PPOM::g_block.debug;
+        if (!s_inMatch) wideForVersus();   // the match scene's first frame, never one under rollback
         s_inMatch = true;
         // Rumble: only this player's port (its pad in the match), on their controller
         // (online.cpp, PADControlMotor / WPADControlMotor). It differs between the machines but

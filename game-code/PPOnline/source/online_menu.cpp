@@ -9,6 +9,7 @@
 //                          Z or B = cancel / clear error; hold B (Brawl's own) = back to the
 //                          ONLINE page, which sends CLEANUP_CONNECTION when the menu loads
 //                          (Slippi OnMenuLoad.asm): the only way to disconnect (no hold Z)
+//                          In a tournament match these ask first (tickCupLeave).
 #include <mu/mu_msg.h>
 #include <string.h>
 
@@ -17,6 +18,7 @@
 #include "build.h"
 #include "button_art.h"
 #include "online_menu.h"
+#include "cup_leave.h"
 #include "training_room.h"
 #include "ppom.h"
 #include "netmenu.h"
@@ -69,8 +71,19 @@ extern "C" {
         u8 drawn;       // match_hud.cpp drew it (low 8 bits of its count)
     };
     PingPopupDebug g_pingPopup;
+    // Tests: the question before leaving a tournament match (tickCupLeave).
+    struct CupLeaveDebug {
+        u32 shown;      // frames it was up
+        u32 opened;     // times it came up
+        u8 cursor;      // CupLeave::Cursor
+        u8 left;        // times LEAVE was chosen
+        u8 waiting;     // it asked about the wait
+        u8 drawn;       // match_hud.cpp drew it (low 8 bits of its count)
+    };
+    CupLeaveDebug g_cupLeave;
     extern u8 g_onlineMatchGame;
     extern u8 g_onlinePickStage;
+    extern u8 g_onlineStageLost;
 }
 
 namespace OnlineMenu {
@@ -80,7 +93,16 @@ namespace OnlineMenu {
     struct State {
         int mode;               // PPOM::Mode, or -1 when not in the online flow
         int phase;
-        char code[PPOM::CODE_LEN + 1];      // Direct/Teams: the code searched for
+        char code[PPOM::CUP_CODE_LEN];      // Direct/Teams: the code searched for
+        bool cup;                           // Direct keypad, private tournament search
+        char cupLine[128];                   // safe waiting text, score or decision
+        u32 cupNoticeFrames;
+        bool cupNoticeRed;                  // cupLine is why the match can't go on
+        bool cupPlayed;                     // the set is played, Dolphin waits for its result
+        bool cupReopen;                     // the match is over: the code box for the next one
+        u32 cupFoundFrames;                 // frames left of "Found <name>", as the match connects
+        u8 cupSeat;                         // this player's in-game port in it (0 P1, 1 P2)
+        bool seekingHidden;                 // the "Seeking" boxes are hidden: the opponent is here
         bool codePreset;                    // Direct: `code` is the launcher's invite (LOCAL
                                             // directJoin): the first START searches it, no keypad
         char peerName[PPOM::NAME_LEN * 3 + 1];
@@ -127,6 +149,7 @@ namespace OnlineMenu {
         bool roomCancelHeld;    // the START held to cancel in the room is still down (the CSS drops it)
         u32 searchSeq;          // seq of the current FIND_OPPONENT (0 = no search)
         bool pollPending;       // a GET_MATCH_STATE (or the FIND_OPPONENT) awaits its answer
+        bool otherVersion;
         u32 pollFrames;         // frames it has been waiting
         char lastScene[24];
         // the CSS rule-line message window, captured from its MuMsg::printIndex call
@@ -220,6 +243,7 @@ namespace OnlineMenu {
         char pingNotice[PPOM::ERROR_LEN];
         u32 pingNoticeFrames;
         bool pingRequeue;
+        CupLeave::State leave;   // the question before leaving a tournament match (tickCupLeave)
         // The launcher's paired Play (LOCAL.directNumber QUEUE_PAIRED): a launcher search found the
         // opponent and mm holds the two for each other, so the next search of this CSS waits on it
         // (no waiting room), and Ranked's starts by itself once a character is placed.
@@ -1893,7 +1917,7 @@ namespace OnlineMenu {
             if (st) st[HAZARD] = PPOM::hazardsOn(ru, stageKind) ? 0 : 1;
         } else {
             for (int i = 0; i < PPOM::SPECIAL_ROWS; i++) r[SPECIAL_ROWS_AT + i] = 0;
-            r[0xA] = (s.mode == PPOM::MODE_DIRECT) ? 1 : 0;   // m_allowPause
+            r[0xA] = (s.mode == PPOM::MODE_DIRECT && !s.cup) ? 1 : 0;   // m_allowPause
             // Auto L-cancel: the build's (layout.h; Cobalt's on), which its matches play too. This
             // is what the waiting room plays: it is set up from here, before any ticket's rules.
             r[0xB] = g_autoLCancelDefault && Build::lCancelRules() ? 1 : 0;
@@ -1926,8 +1950,17 @@ namespace OnlineMenu {
 
     static const u32 QUIT_NOTICE_FRAMES = 300;   // 5 s
 
-    static void setStatus(const char* text, bool red)
+    static void setStatus(const char* text, bool red, bool score = true)
     {
+        // Use Ranked's local-first score prefix on the same CSS line.
+        char scored[sizeof(s.status)];
+        if (score && s.cup && s.phase == PH_CONNECTED && strlen(s.cupLine) == 3 && s.cupLine[1] == '-') {
+            memcpy(scored, s.cupLine, 3);
+            scored[3] = scored[4] = ' ';
+            strncpy(scored + 5, text, sizeof(scored) - 6);
+            scored[sizeof(scored) - 1] = 0;
+            text = scored;
+        }
         // Texts from Dolphin, the server and the opponent's name, UTF-8 (u16ToUtf8): no control
         // bytes (the message system reads them as commands), no character cut off at the end.
         char clean[sizeof(s.status)];
@@ -1974,10 +2007,50 @@ namespace OnlineMenu {
         return true;
     }
 
+    // The opponent is done and this player's time to pick runs out (Local.readySeconds): the last
+    // seconds for the fighter, all of them for the stage, on the character select and the stage
+    // select. The own bit of readyPorts says that the fighter is locked in and only the stage is
+    // open. False: nothing to say.
+    static const u8 READY_LAST_SECONDS = 15;
+    static bool readyCountdown(char* buf)
+    {
+        const PPOM::Local& lo = PPOM::g_block.local;
+        const u8 left = lo.readySeconds;
+        // (2v2's and Ranked's own lines have their seconds)
+        if (s.mode == PPOM::MODE_TWOS || s.mode == PPOM::MODE_RANKED || roomCss() ||
+            s.phase != PH_CONNECTED || !left || lo.localPort >= PPOM::SESSION_PLAYERS)
+            return false;
+        const bool fighter = (lo.readyPorts >> lo.localPort) & 1;
+        if (!fighter && left > READY_LAST_SECONDS) return false;
+        sprintf(buf, "%s is ready \xC2\xB7 %s (%d)", s.peerName[0] ? s.peerName : "Your opponent",
+                fighter ? "pick a stage" : "pick your fighter", left);
+        return true;
+    }
+
+    const char* readyStageText()
+    {
+        static char line[128];
+        return readyCountdown(line) ? line : "";
+    }
+
     static void updateStatus()
     {
         char buf[128];
+        if (s.cupNoticeFrames && s.phase == PH_IDLE) {
+            // It stays over the code box for the next match, and its time runs without the box.
+            if (!CodeEntry::active()) --s.cupNoticeFrames;
+            setStatus(s.cupLine, s.cupNoticeRed);
+            return;
+        }
+        if (s.cup && (s.phase == PH_SEARCHING || s.phase == PH_CONNECTING)) {
+            setStatus(s.cupLine[0] ? s.cupLine : "Waiting for your opponent...", false);
+            return;
+        }
         if (quitNoticeShown()) return;
+        if (s.phase == PH_SEARCHING && s.otherVersion) {
+            setStatus("Players are searching on another version. Check for updates.", false);
+            return;
+        }
         if (roomCss()) {
             updateRoomStatus();
             return;
@@ -2005,7 +2078,9 @@ namespace OnlineMenu {
                 // 2026-12-08; docs/design/game-switch.md §4.3).
                 setStatus("Searching... Press START", false);
             } else {
-                setStatus(usesCode() ? "Press START to enter code" : "Press START to search", false);
+                setStatus(!usesCode() ? "Press START to search" :
+                          s.mode == PPOM::MODE_DIRECT && PPOM::g_block.local.codeReady ? "Press START to join your match" :
+                          "Press START to enter code", false);
             }
             return;
         case PH_SEARCHING:
@@ -2024,6 +2099,17 @@ namespace OnlineMenu {
             if (s.mode == PPOM::MODE_TWOS) {
                 twosConnectedStatus(buf, sizeof(buf));
                 setStatus(buf, false);
+                return;
+            }
+            // The opponent and this player's port, as the tournament match connects.
+            if (s.cupFoundFrames) --s.cupFoundFrames;
+            if (readyCountdown(buf)) {
+                setStatus(buf, false, false);
+                return;
+            }
+            if (s.cup && s.cupFoundFrames && s.peerName[0] && !lockedForNext()) {
+                sprintf(buf, "Found %s \xC2\xB7 You are P%d", s.peerName, s.cupSeat + 1);
+                setStatus(buf, false, false);
                 return;
             }
             // Ranked's game setup has its own line (whose turn it is, the opponent's character;
@@ -2328,6 +2414,8 @@ namespace OnlineMenu {
             }
             return s.ownCode;
         }
+        if (s.cup || s.cupNoticeFrames || (appSinglesOnly() && s.mode == PPOM::MODE_DIRECT))
+            return "CUP";
         if (usesCode()) return s.ownCode;
         // A search of several games: no one rating (each game has its own), the mode instead
         // (docs/design/game-switch.md §4.1; WAITING / ROOM, then RANKED / QUEUE, until board
@@ -2871,7 +2959,7 @@ namespace OnlineMenu {
     bool randomFilterBlocked()
     {
         if (!g_onlineCss || s.mode < 0) return false;
-        return g_onlineCssLock != 0 || s.playback || s.pingUp || s.lastButtons == 0xFFFFFFFF ||
+        return g_onlineCssLock != 0 || s.playback || s.pingUp || s.leave.up || s.lastButtons == 0xFFFFFFFF ||
                CodeEntry::active() || RoomRules::isOpen();
     }
 
@@ -2911,6 +2999,11 @@ namespace OnlineMenu {
         s.rankFrames = 0;   // Ranked: ask for the rating at once
         s.cssMsg = NULL;
         s.code[0] = 0;
+        s.cup = false;
+        s.cupLine[0] = 0;
+        s.cupNoticeFrames = s.cupFoundFrames = 0;
+        s.cupPlayed = s.cupReopen = false;
+        memset(&s.leave, 0, sizeof(s.leave));
         s.codePreset = false;
         s.startPad = 0;
         s.startAlt = 0;
@@ -2923,7 +3016,7 @@ namespace OnlineMenu {
         s.lastCostume = 0;
         s.lastSkinSlot = -1;
         g_onlineMatchGame = 0;
-        g_onlinePickStage = 0;
+        g_onlinePickStage = g_onlineStageLost = 0;
         g_onlineCss = 1;
         s.roomEntry = ROOM_ENTRY_NONE;
         s.roomCreateSent = false;
@@ -2981,7 +3074,7 @@ namespace OnlineMenu {
         s.cssMsg = NULL;
         unlock();
         g_onlineMatchGame = 0;
-        g_onlinePickStage = 0;
+        g_onlinePickStage = g_onlineStageLost = 0;
         g_onlineCss = 0;
         g_cssTeamRoom = 0;
         g_cssTeamColours = 0;
@@ -3053,13 +3146,30 @@ namespace OnlineMenu {
 
     static void startSearch()
     {
+        bool hasHash = false;
+        for (int i = 0; s.code[i]; ++i) if (s.code[i] == '#') hasHash = true;
+        s.cup = s.mode == PPOM::MODE_DIRECT && s.code[0] && !hasHash;
+        s.cupLine[0] = 0;
+        s.cupNoticeFrames = 0;
+        s.cupPlayed = s.cupReopen = false;
+        if (appSinglesOnly() && usesCode() && !s.cup) {
+            memset(s.code, 0, sizeof(s.code));
+            s.codePreset = false;
+            explainLockedMode();
+            return;
+        }
         PPOM::FindOpponent req;
         memset(&req, 0, sizeof(req));
         req.mode = (u8)s.mode;
         int c = selectedChar();
         req.lockedChar = c < 0 ? 0xFF : (u8)plainCss(c);
         req.costume = (u8)selectedCostume();
-        PPOM::asciiToU16(req.code, s.code, PPOM::CODE_LEN);
+        if (s.cup) {
+            PPOM::asciiToU16(req.cupCode, s.code, PPOM::CUP_CODE_LEN);
+            memset(s.code, 0, sizeof(s.code));   // never render a streamed seat code
+        } else {
+            PPOM::asciiToU16(req.code, s.code, PPOM::CODE_LEN);
+        }
         // A launcher invite's code is searched once: cancelled, failed or played, START opens
         // the keypad afterwards as in a plain Direct (the code is in the recent codes then).
         s.codePreset = false;
@@ -3070,7 +3180,7 @@ namespace OnlineMenu {
         // waiting room plays it either way (TrainingRoom::fillPlayer).
         // 2v2 (Sarah's board, 2026-11-03): as Ranked, game 1 is readied on the CSS, where the four
         // see each other and the teams first.
-        lockIn(s.mode == PPOM::MODE_RANKED || s.mode == PPOM::MODE_TWOS ? 0 : 1, 0xFFFF, 0);
+        lockIn(s.cup || s.mode == PPOM::MODE_RANKED || s.mode == PPOM::MODE_TWOS ? 0 : 1, 0xFFFF, 0);
         s.searchSeq = PPOM::post(PPOM::CMD_FIND_OPPONENT, &req, sizeof(req));
         s.pollPending = true;   // Dolphin answers FIND_OPPONENT with the match state
         s.pollFrames = 0;
@@ -3078,6 +3188,7 @@ namespace OnlineMenu {
         // behind; it is not this connection's.
         OnlineMatch::clearPickedStage();
         s.phase = PH_SEARCHING;
+        s.otherVersion = false;
         // Unranked and Ranked wait in Brawl's own waiting room (training_room.cpp), as Brawl's
         // "With Anyone" and Brawlback's Quickplay do (the user's, 2026-10-15): the CSS leaves
         // for it at once.
@@ -3103,7 +3214,25 @@ namespace OnlineMenu {
     // Ranked, Unranked, Direct and Teams are locked. Not before Dolphin has answered.
     // And on a build that does not meet the plugin's contract (Build::conforms, build.h): its
     // matches could not be set up, so nothing is started.
-    bool modesLocked() { return (s.appState >= 0 && s.appState != 1) || !Build::conforms(); }
+    bool appSinglesOnly() { return s.appState == 3; }
+    bool modesLocked()
+    {
+        return (s.appState >= 0 && s.appState != 1 && !appSinglesOnly()) || !Build::conforms();
+    }
+
+    void explainLockedMode()
+    {
+        const u8 explain = 1;
+        PPOM::post(PPOM::CMD_GET_ONLINE_STATUS, &explain, sizeof(explain));
+    }
+
+    void blockLockedMode()
+    {
+        // Consume confirm only, leaving cursor movement and Back to the page.
+        const u32 confirm = 0x100 | BTN_START;
+        if (padButtons(0xC) & confirm) explainLockedMode();
+        maskButtons(confirm);
+    }
 
     void codeEntered(const char* code)
     {
@@ -3130,14 +3259,17 @@ namespace OnlineMenu {
             s.startGuard = START_GUARD_FRAMES;
             return;
         }
-        strncpy(s.code, code, PPOM::CODE_LEN);
-        s.code[PPOM::CODE_LEN] = 0;
+        strncpy(s.code, code, sizeof(s.code) - 1);
+        s.code[sizeof(s.code) - 1] = 0;
         if (usesCode() && s.phase == PH_IDLE && s.code[0]) startSearch();
     }
 
     static void cleanup()
     {
         s.pairWait = false;
+        s.cup = false;
+        s.cupNoticeFrames = 0;
+        s.cupPlayed = s.cupReopen = false;
         PPOM::post(PPOM::CMD_CLEANUP_CONNECTION, NULL, 0);
         unlock();
         s.phase = PH_IDLE;
@@ -3145,9 +3277,58 @@ namespace OnlineMenu {
         s.pollPending = false;
     }
 
+    // A tournament match is over for this player: its line (cupLine) on the status bar, and the
+    // code box opens again for the next one (tick).
+    static void cupEnded(bool red)
+    {
+        s.cup = false;
+        s.cupPlayed = false;
+        s.cupNoticeRed = red;
+        s.cupNoticeFrames = s.cupLine[0] ? 600 : 0;
+        s.cupReopen = true;
+    }
+
+    // The search, the wait or the match ends here and the player stays on the CSS.
+    static void cancelOnCss()
+    {
+        // Cancelled while the CSS fades out for the room: no room, the CSS fades in.
+        TrainingRoom::abandon();
+        // A tournament match opens the code box again: after a played one for the next code (it is
+        // reported already), after LEAVE with this match's code in it (Dolphin fills it in).
+        const bool cup = s.cup, played = cup && s.cupPlayed;
+        cleanup();
+        if (cup) {
+            if (!played) strcpy(s.cupLine, "You left your match. Your code brings you back in.");
+            cupEnded(false);
+        }
+        playSE(SE_BACK);
+    }
+
+    static const u32 CUP_FOUND_FRAMES = 240;   // 4 s
     static void onMatchState(const PPOM::MatchState& m)
     {
         int before = s.phase;
+        if (s.cup) {
+            // The link is gone, or the match is over: its open stage select closes (stage_legal.cpp).
+            // The next link can be there within seconds, so this is kept until it has closed.
+            if (g_onlinePickStage && m.mmState != PPOM::MM_CONNECTION_SUCCESS) g_onlineStageLost = 1;
+            PPOM::u16ToUtf8(s.cupLine, sizeof(s.cupLine), m.errorText, PPOM::ERROR_LEN);
+            s.cupPlayed = m.mmState == PPOM::MM_MATCHMAKING && m.percent == 2;
+            if (m.mmState == PPOM::MM_IDLE) {
+                cupEnded(false);
+            } else if (m.mmState == PPOM::MM_ERROR && s.cupLine[0]) {
+                // A wrong code, a match that is over, no way back into it: nothing to clear with B.
+                // Dolphin drops the search and takes the next code.
+                cleanup();
+                cupEnded(true);
+                playSE(SE_ERROR);
+                return;
+            } else if (before == PH_CONNECTED && m.mmState != PPOM::MM_CONNECTION_SUCCESS) {
+                // A new link may reuse this game number. Always require a fresh lock.
+                unlock();
+            }
+        }
+        s.otherVersion = m.mmState == PPOM::MM_MATCHMAKING && m.percent == 1;
         PPOM::u16ToUtf8(s.peerName, sizeof(s.peerName), m.peerName, PPOM::NAME_LEN);
         PPOM::u16ToAscii(s.peerCode, m.peerCode, sizeof(s.peerCode));
         switch (m.mmState) {
@@ -3180,6 +3361,10 @@ namespace OnlineMenu {
             break;
         case PPOM::MM_CONNECTION_SUCCESS:
             s.phase = PH_CONNECTED;
+            if (s.cup && before != PH_CONNECTED) {
+                s.cupSeat = m.role == 2 ? 1 : 0;
+                s.cupFoundFrames = CUP_FOUND_FRAMES;
+            }
             break;
         case PPOM::MM_ERROR:
         default: {
@@ -4167,7 +4352,8 @@ namespace OnlineMenu {
             setStatus(roomPicksStage() ? "Press START to select stage" : "Press START to lock in", false);
             return;
         }
-        if (s.roomText[0] && (roomActive() || s.roomError)) {
+        // A declined code can leave a normal line while START already accepts another code.
+        if (s.roomText[0] && (roomActive() || s.roomError || s.roomEntry == ROOM_ENTRY_JOIN)) {
             setStatus(s.roomText, s.roomError);
             return;
         }
@@ -5302,7 +5488,9 @@ namespace OnlineMenu {
             return se.roomStatus == 0 && !roomLocked() && lockChar() >= 0 && !roomSittingOut();
         }
         if (s.phase == PH_IDLE) return selectedChar() >= 0;
-        if (s.phase != PH_CONNECTED || !sessionGame() || lockedIn() || lockChar() < 0) return false;
+        // A tournament match's opponent is here already: the line says to press START, and the
+        // banner over their empty place read as if the fight were on.
+        if (s.phase != PH_CONNECTED || s.cup || !sessionGame() || lockedIn() || lockChar() < 0) return false;
         // Ranked: only in the steps that take a lock-in (not the strikes on the stage select).
         return s.mode != PPOM::MODE_RANKED || (s.step.active && s.step.mayLock && !s.step.toSss);
     }
@@ -5342,7 +5530,7 @@ namespace OnlineMenu {
             // A search of several games names them too (docs/design/game-switch.md §4.1):
             // "RANKED (Project+, Cobalt X) - Searching for opponent - Hold START to cancel".
             char modeGames[sizeof(s.gamesNames) + 16];
-            if (severalGames()) {
+            if (severalGames() && !s.otherVersion) {
                 sprintf(modeGames, "%s (%s)", mode, s.gamesNames);
                 mode = modeGames;
             }
@@ -5594,6 +5782,62 @@ namespace OnlineMenu {
 
     void pingPopupDrawn() { g_pingPopup.drawn++; }
 
+    // ---- Leaving a tournament match ------------------------------------------------------------
+    // Holding B, A on LEAVE, and B or Z during the wait ask first (cup_leave.h), but only in a
+    // tournament match: every other mode leaves as before. The question comes before anything else
+    // reads the controllers. Nothing waits for its answer: a match found, a character's time limit
+    // and the match's start go on under it, and it closes when the CSS leaves.
+    static const int HAND_BACK = 4;   // HAND_TARGET: the BACK button (LEAVE online)
+
+    static bool handOnBack()
+    {
+        const u8* area = playerArea();
+        const u8* hand = area ? *(const u8* const*)(area + 0x1A8) : NULL;
+        return isPtr((u32)hand) && *(const int*)(hand + HAND_TARGET) == HAND_BACK;
+    }
+
+    static void tickCupLeave()
+    {
+        CupLeave::Input in;
+        const bool connected = s.phase == PH_CONNECTED;
+        // (A played match is reported already: leaving it loses nothing.)
+        in.match = s.cup && !s.cupPlayed && !s.playback && !CodeEntry::active() &&
+                   (connected || s.phase == PH_SEARCHING || s.phase == PH_CONNECTING);
+        in.waiting = !connected;
+        in.leaving = connected && (g_onlineMatchGame || g_onlinePickStage);
+        in.onBack = in.match && handOnBack();
+        in.now = padButtons(0x0);
+        in.pressed = padButtons(0xC);
+        in.stick = stickSide();
+        const CupLeave::Output out = CupLeave::step(s.leave, in);
+        if (out.freeze) freezePads();
+        else if (out.mask) maskButtons(out.mask);
+        if (out.freeze) g_cupLeave.shown++;
+        g_cupLeave.cursor = s.leave.cursor;
+        g_cupLeave.waiting = s.leave.waiting;
+        if (out.sound == CupLeave::OPENED) {
+            g_cupLeave.opened++;
+            playSE(SE_DECIDE);
+        } else if (out.sound == CupLeave::MOVED) {
+            playSE(SE_CURSOR);
+        } else if (out.leave) {
+            g_cupLeave.left++;
+            cancelOnCss();   // (with its sound)
+        } else if (out.sound == CupLeave::STAYED) {
+            playSE(SE_BACK);
+        }
+    }
+
+    bool cupLeave(CupLeavePopup* out)
+    {
+        if (!s.leave.up || !g_onlineCss) return false;
+        out->waiting = s.leave.waiting;
+        out->cursor = s.leave.cursor;
+        return true;
+    }
+
+    void cupLeaveDrawn() { g_cupLeave.drawn++; }
+
     // The CSS's hand follows the controller the player uses (bug report #462, SRLO#707 on
     // EmissaryRecomp: "cant swap characters in unranked after playing - analog stick doesnt move
     // the hand"). The Wi-Fi CSS plays one pad, the panel's (area+0x1DC, from gmSetRule+0x24: see
@@ -5643,7 +5887,7 @@ namespace OnlineMenu {
         s_padTiltKnown = true;
         u8* area = playerArea();
         const int pad = panelPad(area);
-        if (pad < 0 || s.playback || CodeEntry::active() || pingPopupStep()) return;
+        if (pad < 0 || s.playback || CodeEntry::active() || pingPopupStep() || s.leave.up) return;
         u8* hand = *(u8**)(area + 0x1A8);
         if (!isPtr((u32)hand) || *(int*)(hand + HAND_MODE) != 0) return;
         const u8* own = ps + 0x244 + 0x40 * pad;
@@ -5901,6 +6145,7 @@ namespace OnlineMenu {
         if (!onCss) {
             s.cssSeen = false;
             s.startOnLanding = false;
+            memset(&s.leave, 0, sizeof(s.leave));   // the match started: nobody left
             s_tagReplug = 0;
             s_padTiltKnown = false;
             s_handStill = s_handBusy = s_handApart = s_handTold = 0;
@@ -5908,9 +6153,17 @@ namespace OnlineMenu {
             return;
         }
         holdBGuard();
+        tickCupLeave();
         tickRoomLeave();
 
         hideHeaderArt();
+        // With a tournament match's opponent here, or its set played, nobody is looked for: no
+        // "Seeking" boxes.
+        {
+            const bool here = s.cup && (s.phase == PH_CONNECTED || s.cupPlayed) && !roomCss();
+            if (here || s.seekingHidden) RoomCss::showSeeking(!here);
+            s.seekingHidden = here;
+        }
         // The panel's tag, for the next online CSS (and Dolphin's, with the lock-in). Once the
         // CSS has printed its rule line its panel has the tag restoreTag gave it.
         if (s.cssMsg && !keepTagThroughUnplug()) {
@@ -6038,10 +6291,15 @@ namespace OnlineMenu {
         } else {
             // START: lock in and search (Unranked) or enter the code (Direct, Teams), once a
             // character is selected (Slippi shows the START prompt only then).
-            if ((pressed & BTN_START) && s.phase == PH_IDLE && selectedChar() >= 0) {
+            if (!s.cupNoticeFrames) s.cupReopen = false;
+            if (s.cupReopen && s.phase == PH_IDLE && selectedChar() >= 0) {
+                CodeEntry::open(LOCAL_PORT, false);
+                if (CodeEntry::active()) s.cupReopen = false;
+            } else if ((pressed & BTN_START) && s.phase == PH_IDLE && selectedChar() >= 0) {
                 if (usesCode() && s.codePreset && s.code[0]) {
                     startSearch();   // the launcher's invite: the code is known, no keypad
                 } else if (usesCode()) {
+                    s.cupNoticeFrames = 0;
                     CodeEntry::open(LOCAL_PORT, false);
                 } else {
                     startSearch();
@@ -6056,10 +6314,7 @@ namespace OnlineMenu {
             if (s.phase == PH_SEARCHING || s.phase == PH_CONNECTING || s.phase == PH_ERROR) {
                 if (pressed & (BTN_Z | BTN_B)) {
                     if (pressed & BTN_B) maskPressed(BTN_B);
-                    // Cancelled while the CSS fades out for the room: no room, the CSS fades in.
-                    TrainingRoom::abandon();
-                    cleanup();
-                    playSE(SE_BACK);
+                    cancelOnCss();
                 }
             } else if (s.phase == PH_CONNECTED) {
                 tickConnected(pressed);

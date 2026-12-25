@@ -801,10 +801,9 @@ namespace MatchHud {
         printCentredXY(t, x, y, w > maxW ? scale * maxW / w : scale, scale, color);
     }
 
-    static void drawPingPopup()
+    // The box of a question over the CSS, `x0` to `x1` wide, with `title` in its band.
+    static void drawPopupBox(const char* title, float x0, float x1)
     {
-        OnlineMenu::PingPopup p;
-        if (!OnlineMenu::pingPopup(&p)) return;
         // The dim covers the screen, whatever its shape (as the fade); the popup is in the 16:9
         // picture with the CSS.
         begin2D(true);
@@ -812,27 +811,40 @@ namespace MatchHud {
         quad(-8.0f, -8.0f, SCREEN_W + 8.0f, SCREEN_H + 8.0f, 0x00000090);   // the CSS dimmed
         begin2D();
         s_aspectX = aspectX();
-        const float cx = (PU_X0 + PU_X1) * 0.5f, maxW = PU_X1 - PU_X0 - 24.0f;
         quadSetup();
-        quad(PU_X0 - 3.0f, PU_Y0 - 3.0f, PU_X1 + 3.0f, PU_Y1 + 3.0f, 0xE6E6E6FF);   // rim
-        quad(PU_X0, PU_Y0, PU_X1, PU_Y1, 0x1A1A22F6);
-        quad(PU_X0, PU_Y0, PU_X1, PU_Y0 + PU_BAND, 0x8C1010FF);
+        quad(x0 - 3.0f, PU_Y0 - 3.0f, x1 + 3.0f, PU_Y1 + 3.0f, 0xE6E6E6FF);   // rim
+        quad(x0, PU_Y0, x1, PU_Y1, 0x1A1A22F6);
+        quad(x0, PU_Y0, x1, PU_Y0 + PU_BAND, 0x8C1010FF);
+        printFitted(title, (x0 + x1) * 0.5f, PU_Y0 + 8.0f, PU_TITLE_SCALE, x1 - x0 - 24.0f, 0xFFFFFFFF);
+    }
+
+    // Its two buttons, the cursor's red.
+    static void drawPopupButtons(const char* const labels[2], int cursor, float cx)
+    {
+        for (int i = 0; i < 2; i++) {
+            const bool on = cursor == i;
+            const float x0 = cx + (i == 0 ? -PU_BTN_GAP * 0.5f - PU_BTN_W : PU_BTN_GAP * 0.5f);
+            quadSetup();
+            if (on) quad(x0 - 2.0f, PU_BTN_Y0 - 2.0f, x0 + PU_BTN_W + 2.0f, PU_BTN_Y1 + 2.0f, 0xFFFFFFFF);
+            quad(x0, PU_BTN_Y0, x0 + PU_BTN_W, PU_BTN_Y1, on ? 0xD82020FF : 0x44444CFF);
+            printFitted(labels[i], x0 + PU_BTN_W * 0.5f, PU_BTN_Y0 + 7.0f, PU_BTN_SCALE, PU_BTN_W - 8.0f,
+                        on ? 0xFFFFFFFF : 0xB0B0B0FF);
+        }
+    }
+
+    static void drawPingPopup()
+    {
+        OnlineMenu::PingPopup p;
+        if (!OnlineMenu::pingPopup(&p)) return;
+        const float cx = (PU_X0 + PU_X1) * 0.5f, maxW = PU_X1 - PU_X0 - 24.0f;
         char buf[48];
         sprintf(buf, "High ping: %u ms", (unsigned)p.ms);
-        printFitted(buf, cx, PU_Y0 + 8.0f, PU_TITLE_SCALE, maxW, 0xFFFFFFFF);
+        drawPopupBox(buf, PU_X0, PU_X1);
         if (p.state == OnlineMenu::PINGUP_ASK) {
             sprintf(buf, "Play anyway? (%u)", (unsigned)p.seconds);
             printFitted(buf, cx, PU_Y0 + 64.0f, PU_TEXT_SCALE, maxW, 0xFFFFFFFF);
             static const char* const LABELS[2] = {"PLAY", "CANCEL"};
-            for (int i = 0; i < 2; i++) {
-                const bool on = p.cursor == i;
-                const float x0 = cx + (i == 0 ? -PU_BTN_GAP * 0.5f - PU_BTN_W : PU_BTN_GAP * 0.5f);
-                quadSetup();
-                if (on) quad(x0 - 2.0f, PU_BTN_Y0 - 2.0f, x0 + PU_BTN_W + 2.0f, PU_BTN_Y1 + 2.0f, 0xFFFFFFFF);
-                quad(x0, PU_BTN_Y0, x0 + PU_BTN_W, PU_BTN_Y1, on ? 0xD82020FF : 0x44444CFF);
-                printFitted(LABELS[i], x0 + PU_BTN_W * 0.5f, PU_BTN_Y0 + 7.0f, PU_BTN_SCALE, PU_BTN_W - 8.0f,
-                            on ? 0xFFFFFFFF : 0xB0B0B0FF);
-            }
+            drawPopupButtons(LABELS, p.cursor, cx);
         } else {
             printFitted("Play anyway?", cx, PU_Y0 + 64.0f, PU_TEXT_SCALE, maxW, 0x9A9AA2FF);
             printFitted(p.line, cx, PU_BTN_Y0 + 7.0f, PU_TEXT_SCALE, maxW,
@@ -841,12 +853,29 @@ namespace MatchHud {
         OnlineMenu::pingPopupDrawn();
     }
 
+    // The question before leaving a tournament match (OnlineMenu::cupLeave), in the same box, wider.
+    static const float CL_X0 = 150.0f, CL_X1 = 490.0f;
+    static void drawCupLeave()
+    {
+        OnlineMenu::CupLeavePopup p;
+        if (!OnlineMenu::cupLeave(&p)) return;
+        const float cx = (CL_X0 + CL_X1) * 0.5f;
+        drawPopupBox(p.waiting ? "Stop waiting for your match?" : "Leave this tournament match?", CL_X0, CL_X1);
+        if (!p.waiting)
+            printFitted("You have 5 minutes to come back.", cx, PU_Y0 + 64.0f, PU_TEXT_SCALE,
+                        CL_X1 - CL_X0 - 24.0f, 0xFFFFFFFF);
+        static const char* const LABELS[2] = {"STAY", "LEAVE"};
+        drawPopupButtons(LABELS, p.cursor, cx);
+        OnlineMenu::cupLeaveDrawn();
+    }
+
     // Inline hook at 0x8001792C (gfApplication frame loop, `addi r3, r30, 0x118`).
     static void onFrameDrawn()
     {
         OnlineMatch::onFrameDrawn();
         draw();
         drawPingPopup();
+        drawCupLeave();
         drawFade();
         LocalAspect::frame();
     }

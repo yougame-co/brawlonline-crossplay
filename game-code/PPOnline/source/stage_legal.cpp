@@ -48,6 +48,7 @@
 extern "C" {
     extern u8 g_onlineCss;
     extern u8 g_onlinePickStage;
+    extern u8 g_onlineStageLost;
     // Tests (PPOnlineMain.map): page setups, set pages, the last setup's outcome (0 the set's
     // page, 1 no set step, 2 inactive, 3 no lists, 4 the custom page, 5 no stage on P+'s pages,
     // 7 more stages than one page lays out), P+'s pages put back.
@@ -169,7 +170,7 @@ namespace StageLegal {
     // rule line ("4 VERSUS"), printed by sel_stage+0x635C.
     static MuMsg* s_sssMsg = NULL;
     static bool s_sssDirty = false;
-    static char s_sssText[64];
+    static char s_sssText[128];
 
     void onMsgCreate(MuMsg* m, u32 caller)
     {
@@ -624,6 +625,10 @@ extern "C" {
     // Anyone picks: leave at once with SESSION's stage (the host took the first pick).
     static bool s_anyLeave = false;
 
+    // A tournament match whose link is gone while its stage is being picked: leave at once, without a
+    // pick (g_onlineStageLost, online_match.cpp). The character select says that the match is rejoined.
+    static bool s_lostLeave = false;
+
     // The A that leaves by itself (Ranked, anyone picks) is pressed by the controller that locked
     // in. No pad pressed it, and with any controller in charge (task+0x278 = 0xF0) the decide
     // (sel_stage+0x4EF0) scans the eight pads for the one that did, finds none (-1), and reads
@@ -701,6 +706,19 @@ extern "C" {
             return out;
         }
         s_anyLeave = false;
+        s_lostLeave = g_onlinePickStage && g_onlineStageLost;
+        if (s_lostLeave) {
+            u32* hovered = (u32*)(task + 0x244);
+            if (*hovered - 0x30u <= 7u) *hovered = 0;   // not on a button, as below
+            return leaveWithA(task, pressed & ~(0x200u | 0x400u | 0x80000u | 0x1000u | 0x10u));
+        }
+        {
+            // The opponent waits for the stage: the seconds left (a space takes the line away).
+            static bool s_readyShown = false;
+            const char* const ready = OnlineMenu::readyStageText();
+            if (ready[0] || s_readyShown) StageLegal::showTurn(ready[0] ? ready : " ");
+            s_readyShown = ready[0] != 0;
+        }
         if (StageLegal::roomPick() == StageLegal::ROOM_RANDOM) {
             StageLegal::apply(false);   // any stage: only P+'s random keeps to the room's stages
             return pressed;
@@ -784,6 +802,13 @@ extern "C" {
             int kind = StageLegal::kindAt(page, pos);
             if (pos >= 0 && kind > 0) OnlineMenu::anyonePick((u16)kind, OnlineMatch::sssAsl());
             return -1;
+        }
+        if (s_lostLeave) {
+            // Any stage of this page: it isn't kept.
+            for (int p = 0; p < 39; p++) {
+                if (StageLegal::kindAt(Build::stageCurrentPage(), p) > 0) return p;
+            }
+            return pos;
         }
         if (StageLegal::s_secretStart) return pos;   // P+ opens the secret list (only on a pick)
         if (!StageLegal::active()) return pos;
@@ -952,7 +977,7 @@ extern "C" {
                             *(u8*)(task + 0x605A) != 0xFF;
         // Once it leaves (anyone picks: the host took a pick, or the session is gone), any entry it
         // takes does, the first one where the cursor is on none: the match plays SESSION's.
-        if (any == OnlineMenu::ANY_DECIDED || any == OnlineMenu::ANY_GONE) return sel < 0 && secret ? 0 : sel;
+        if (any == OnlineMenu::ANY_DECIDED || any == OnlineMenu::ANY_GONE || s_lostLeave) return sel < 0 && secret ? 0 : sel;
         // P+'s secret list of a stage: the stage with that entry is the pick.
         if (secret) return sel >= 0 && StageLegal::secretPick(sel, type) ? sel : -1;
         // (a stage builder stage is not a stage kind the lock-in can carry; offline the stage
