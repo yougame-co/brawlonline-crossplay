@@ -1024,3 +1024,21 @@ if(USE_RETRO_ACHIEVEMENTS)
     target_compile_definitions(core PUBLIC -DRC_CLIENT_SUPPORTS_RAINTEGRATION)
   endif()
 endif()
+add_subdirectory(${CMAKE_SOURCE_DIR}/Externals/omc ${CMAKE_BINARY_DIR}/omc)
+# Tournament matches can be watched while they are played. Nothing is sent for any other match.
+# A plain variable, so a build folder that still remembers the kit's own OFF gets it too.
+option(BO_LIVE_VIEWING "Send tournament matches to the people watching them" ON)
+set(OMC_KIT_LIVE ${BO_LIVE_VIEWING})
+include(${CMAKE_SOURCE_DIR}/Externals/omc/kits/dolphin/OmcKit.cmake)
+dolphin_disable_warnings(omc)
+omc_kit_attach(core)
+if(OMC_KIT_LIVE)
+  target_link_libraries(core PRIVATE CURL::libcurl)
+endif()
+set_property(SOURCE "${OMC_KIT_DIR}/OmcKitFind.cpp" APPEND PROPERTY
+  COMPILE_DEFINITIONS OMC_KIT_BO_VERSION="${bo_version}")
+set_property(SOURCE Core.cpp APPEND PROPERTY
+  COMPILE_DEFINITIONS BO_BUILD_VERSION="${bo_build_version}")
+# Shared public types must agree in Dolphin, its UI and brawl_online_core.
+target_compile_definitions(core PUBLIC BO_SHARED_POOL=1)
+target_compile_definitions(core PRIVATE OMC_KIT_BRAWL_ONLINE=1 OMC_KIT_GAME_SESSION=1)

@@ -47,6 +47,7 @@
 #include "Core/HW/Wiimote.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Rollback/GameplayOnlineBackend.h"
 #include "Core/Rollback/MachineSession.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -223,8 +224,7 @@ static bool CheckIfStateLoadIsAllowed(Core::System& system)
   // Brawl Online: nor in a Brawl session (connecting to the end of its set, menus included), its
   // sync test, or a replay or a spectated game. A load there runs on this machine only, so the
   // others play on from frames it no longer has and the match desyncs (bug report #577).
-  if (Machine::IsArmed() || Gprb::Session::GetLobby().active ||
-      Gprb::Session::InMatchSimulation() || Gprb::Session::IsPlayback())
+  if (Gprb::InOnlineSession() || Gprb::Session::InMatchSimulation() || Gprb::Session::IsPlayback())
   {
     OSD::AddMessage("Loading savestates is disabled in an online session");
     return false;

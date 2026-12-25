@@ -31,8 +31,9 @@ std::unique_ptr<Online::SessionBackend> MakeOnlineBackend();
 void RegisterOnlineBackend();
 
 // Other players' games run with this one: a Brawl session (connecting to the end of its set, menus
-// included) or a whole-machine one. Dolphin's own pause, frame advance and slower speed are refused
-// then: they stop this machine only, and the others wait for its inputs (bug report #929: F10 as a
-// lag switch).
+// included), a cross-play match or its search, or a whole-machine session. Dolphin's own pause, frame
+// advance, speed keys, reset and state loading are refused then: they change this machine only, and
+// the others wait for its inputs or the games drift apart (bug report #929: F10 as a lag switch).
+// Any thread.
 bool InOnlineSession();
 }  // namespace Gprb
