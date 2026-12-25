@@ -17,6 +17,10 @@
 
 #include "BrawlOnline/Config/OnlineSettings.h"
 
+#include "Core/Config/MainSettings.h"
+#include "Core/HW/GCPad.h"
+#include "Core/HW/SI/SI_Device.h"
+
 #include "InputCommon/ControlReference/ControlReference.h"
 #include "InputCommon/ControllerEmu/Control/Control.h"
 #include "InputCommon/ControllerEmu/ControlGroup/Buttons.h"
@@ -263,6 +267,41 @@ bool IsPressed(int id, bool held)
     s_hotkey_down[group] &= ~(1 << group_key);
   }
 
+  return false;
+}
+
+bool IsPadKey(int id)
+{
+  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
+  const auto plain = [](const ControlReference& ref) {
+    std::string key = ref.GetExpression();
+    std::erase(key, '`');
+    return key;
+  };
+  auto* const manager = static_cast<HotkeyManager*>(s_config.GetController(0));
+  const int group = manager->FindGroupByID(id);
+  const std::string key = plain(*manager->GetHotkeyGroup(static_cast<HotkeyGroup>(group))
+                                     ->controls[manager->GetIndexForGroup(group, id)]
+                                     ->control_ref);
+  if (key.empty())
+    return false;
+  InputConfig* const pads = Pad::GetConfig();
+  for (int port = 0; port < std::min(pads->GetControllerCount(), 4); ++port)
+  {
+    if (!SerialInterface::SIDevice_IsGCController(Config::Get(Config::GetInfoForSIDevice(port))))
+      continue;
+    const auto* const pad = pads->GetController(port);
+    if (!(pad->GetDefaultDevice() == manager->GetDefaultDevice()))
+      continue;
+    for (const auto& pad_group : pad->groups)
+    {
+      for (const auto& control : pad_group->controls)
+      {
+        if (plain(*control->control_ref) == key)
+          return true;
+      }
+    }
+  }
   return false;
 }
 

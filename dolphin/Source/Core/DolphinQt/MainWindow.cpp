@@ -1617,6 +1617,13 @@ void MainWindow::OnRenderWidgetClosed()
 
 void MainWindow::Reset()
 {
+  // Brawl Online: only this machine's game would start over, and the match would be lost.
+  if (Gprb::InOnlineSession())
+  {
+    OSD::AddMessage("Resetting is disabled in an online session");
+    return;
+  }
+
   auto& movie = m_system.GetMovie();
   if (movie.IsRecordingInput())
     movie.SetReset(true);
