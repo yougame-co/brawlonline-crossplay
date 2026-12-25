@@ -21,6 +21,9 @@ namespace OnlineMenu {
     bool staminaOn();                    // the STAMINA row is 2: each player picks their HP
     void codeEntered(const char* code);  // from CodeEntry: set the code and start the search
     int currentMode();                  // PPOM::Mode of the online CSS, -1 outside it
+    bool appSinglesOnly();
+    void explainLockedMode();
+    void blockLockedMode();
     bool modesLocked();                 // logged out or update required: no online mode
     void restoreCss();                  // prepare the room panels, tag and All-Star roster on return
     void allStarTablesWritten();        // All-Star: a match setup wrote the roster tables
@@ -47,6 +50,13 @@ namespace OnlineMenu {
     };
     bool pingPopup(PingPopup* out);
     void pingPopupDrawn();               // match_hud.cpp drew it (tests)
+    // The question before leaving a tournament match (cup_leave.h), for match_hud.cpp to draw.
+    struct CupLeavePopup {
+        bool waiting;    // about the wait, not about a connected match
+        u8 cursor;       // CupLeave::Cursor: 0 STAY, 1 LEAVE
+    };
+    bool cupLeave(CupLeavePopup* out);
+    void cupLeaveDrawn();                // match_hud.cpp drew it (tests)
 
     // Rooms (docs/design/rooms.md, docs/rooms-game-interface.md). A room's CSS is the Wi-Fi CSS
     // in MODE_TEAMS (Slippi's mode 3, which the room's game ticket uses) with a room entry.
@@ -64,6 +74,7 @@ namespace OnlineMenu {
     u16 anyoneStage();                   // the stage the host took (SESSION's)
     bool anyonePick(u16 kind, u16 asl);  // this player's pick (false: not now); asl: PPOM::aslWord's
     const char* anyoneText();            // the stage select's header line
+    const char* readyStageText();        // the same line while the opponent waits for the pick, or ""
     bool nobodyPlaysHere();              // the online match is a replay or a watched room game
     void prepareCss();                   // the CSS is about to be built (sqNetAnyOkiraku)
     void menuPageRunning(u8* page);      // a menu page the launcher's join can leave from ran
@@ -103,6 +114,7 @@ namespace RoomCss {
     void prepareRecords();               // before the CSS is built: four full panels
     void releaseRecords();               // a room's CSS built again as another: records as before
     void reset();                        // the CSS is gone
+    void showSeeking(bool on);           // the other places' boxes on a CSS that isn't a room's
     void taskGone(u8* task);             // muSelCharTask's destructor: our HP boxes' leftovers deleted
     void forgetCopies();                 // its label copies are about to be freed (Labels::releaseCopies)
     // boxKind: the panels' boxes: BOX_STOCKS with the room's P+ STOCK CONTROL (a stock match, or

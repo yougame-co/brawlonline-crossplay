@@ -405,6 +405,18 @@ namespace RoomCss {
         return isPtr(o) ? (u8*)o : NULL;
     }
 
+    void showSeeking(bool on)
+    {
+        u8* task = cssTask();
+        for (int i = 1; task && i < 4; i++) {
+            u8* a = area(task, i);
+            u8* so = a ? stateObj(a) : NULL;
+            u32 obj = so ? *(u32*)(so + 0xC) : 0;
+            u32 mdl = isPtr(obj) ? *(u32*)(obj + 0xC) : 0;
+            if (isPtr(mdl)) SET_VIS((void*)mdl, on);
+        }
+    }
+
     // A 2v2 party's CSS (setTwos): its closed slots are not shown; the open one asks for a code.
     static bool s_twos = false;
     // (for "(A) Enter Code": the plates' font has no brackets of any kind, ASCII or fullwidth,
