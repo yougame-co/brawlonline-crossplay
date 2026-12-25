@@ -301,6 +301,11 @@ def test_room_requests_errors_and_the_launcher(backend: OnlineBackend,
         _wait(lambda: a.game_status()["state"] == "idle" and a.game_status()["screen"] == "room", 10,
               "game-status idle on the room CSS")
 
+        # An invalid Y alias must fail synchronously without a pending BO join.
+        st = a.room("join", code="YKKY")
+        assert st["error"] and st["text"] == "Room not found.", st
+        assert st["phase"] == 0 and not a.rooms()["pending"]
+
         # Create.
         st = a.room("create", 1)
         assert st["phase"] in (1, 2)

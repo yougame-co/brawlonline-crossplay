@@ -1,0 +1,21 @@
+# A build with online matches never leaves live viewing out unnoticed.
+function(configure name wanted)
+  execute_process(COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_LIST_DIR}/live_switch -B ${WORK}/${name}
+    -G ${GENERATOR} -DCMAKE_MAKE_PROGRAM=${MAKE} ${ARGN} RESULT_VARIABLE failed OUTPUT_VARIABLE said ERROR_VARIABLE said)
+  string(REGEX REPLACE "[ \n]+" " " said "${said}")
+  if(wanted STREQUAL "")
+    if(failed)
+      message(FATAL_ERROR "${name} must configure: ${said}")
+    endif()
+  elseif(NOT failed OR NOT said MATCHES "${wanted}")
+    message(FATAL_ERROR "${name} must stop with \"${wanted}\": ${said}")
+  endif()
+endfunction()
+file(REMOVE_RECURSE ${WORK})
+configure(on "" -DOMC_KIT_YOUGAME_DIR=${SDK} -DOMC_KIT_LIVE=ON)
+configure(off "would leave out live viewing" -DOMC_KIT_YOUGAME_DIR=${SDK})
+configure(without "" -DOMC_KIT_YOUGAME_DIR=${SDK} -DOMC_KIT_WITHOUT_LIVE=ON)
+# An old build folder that remembers OFF.
+configure(on "would leave out live viewing" -DOMC_KIT_LIVE=OFF)
+configure(no_library "there is no YouGame library" -DOMC_KIT_YOUGAME_DIR=${WORK}/none -DOMC_KIT_LIVE=ON)
+configure(menu_only "" -DOMC_KIT_YOUGAME_DIR=${WORK}/none)

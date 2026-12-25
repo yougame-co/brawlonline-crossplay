@@ -199,6 +199,8 @@ def test_twos_four_alone(backend: OnlineBackend, dolphin: Callable[..., DolphinI
     for g in gs[:3]:
         _search(g)
     _wait(lambda: _banner_shown(gs[0], "2V2 - Searching for players - Hold START to cancel"), 60, "the 2V2 banner")
+    for g in gs[:3]:
+        assert g.c.mm_status()["mode"] == "twos"
     gs[0].shot("02-waiting-room")
     _search(gs[3])
 
@@ -327,6 +329,7 @@ def test_twos_pair_and_two_alone(backend: OnlineBackend, dolphin: Callable[..., 
     # room"); the match found ends it, and the four go to game 1's CSS.
     for g in (a, b):
         _wait(lambda g=g: _in_pair_room(g), 120, f"{g.name}: in the pair room")
+        assert g.c.mm_status()["mode"] == "twos"
         assert g.debug_scratch()[5] & 0x400000, f"{g.name}: not straight from the CSS"
     time.sleep(3)
     for g in (a, b):
