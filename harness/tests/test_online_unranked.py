@@ -122,6 +122,7 @@ def test_unranked_pairs_strangers_on_a_server_stage(backend: OnlineBackend,
     # A searches alone first: queued, the game shows "Searching for opponent".
     _search_unranked(a)
     _wait(lambda: a.c.mm_status()["state"] == "matchmaking", 20, "A in the Unranked queue")
+    assert a.c.mm_status()["mode"] == "unranked"
     a.steps("wait 30")
     a.shot("04-searching")
     assert a.response()["mm_state"] in (1, 2)
@@ -476,6 +477,7 @@ def test_unranked_search_ends_with_the_server_error(backend: OnlineBackend,
     assert g.locked()
     before = g.css()
     g.press_until("B", lambda: g.c.mm_status()["state"] == "idle", "the cleanup")
+    assert "mode" not in g.c.mm_status()
     _wait(lambda: not g.locked(), 5, "the CSS to unlock")
     g.steps("wait 20")
     assert g.css() == before
