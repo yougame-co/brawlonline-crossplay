@@ -68,7 +68,8 @@ namespace OnlineMenu {
     void prepareCss();                   // the CSS is about to be built (sqNetAnyOkiraku)
     void menuPageRunning(u8* page);      // a menu page the launcher's join can leave from ran
     void topPageRunning(u8* page);       // the main menu's top page ran (the same, no Wi-Fi task)
-    void noteQuit(int port);             // the last game ended by this port's quit: the CSS says so
+    // The last game ended by this port's quit: the CSS says so, with the name the match had.
+    void noteQuit(int port, const u16* matchName);
     void waitingRoomEnded(int how);      // the waiting room has ended (TrainingRoom::End)
     void pairRoomEnded();                // a 2v2 party's pair room's match has ended (OnlineMatch)
     u8 lockedTagRecord();                // the last lock-in's name tag (record +0x18, 0x78 none)

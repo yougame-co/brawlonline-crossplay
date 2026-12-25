@@ -274,4 +274,7 @@ void GetStatus(bool ignore_focus);
 bool IsEnabled();
 void Enable(bool enable_toggle);
 bool IsPressed(int Id, bool held);
+// The hotkey's key also moves an emulated GameCube controller (the arrow keys are both the default
+// stick and the default volume keys).
+bool IsPadKey(int id);
 }  // namespace HotkeyManagerEmu

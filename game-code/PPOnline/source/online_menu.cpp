@@ -3303,6 +3303,9 @@ namespace OnlineMenu {
         }
         if (!(pressed & BTN_START) || lockChar() < 0) return;
         if (ranked && !(s.step.active && s.step.mayLock)) return;
+        // A stage select left after the last connection ended (a pick, or B) is not this lock-in's:
+        // the pick comes after it, on the stage select it opens.
+        OnlineMatch::clearPickedStage();
         lockIn(game, picksStage() ? PPOM::STAGE_PENDING : 0xFFFF, 0);
     }
 
@@ -4732,6 +4735,8 @@ namespace OnlineMenu {
                         playSE(SE_ERROR);
                     }
                 } else if (!roomLockedForNext() && (waiting || ownGame) && lockChar() >= 0) {
+                    // (nor is a stage select left as the room's last session ended: tickConnected)
+                    OnlineMatch::clearPickedStage();
                     lockIn(roomGame(), roomPicksStage() ? PPOM::STAGE_PENDING : 0xFFFF, 0);
                 }
             }
@@ -6075,11 +6080,11 @@ namespace OnlineMenu {
         showOwnCode();
     }
 
-    void noteQuit(int port)
+    void noteQuit(int port, const u16* matchName)
     {
         if (port < 0 || port >= PPOM::SESSION_PLAYERS) return;
         char name[PPOM::NAME_LEN * 3 + 1];
-        PPOM::u16ToUtf8(name, sizeof(name), PPOM::g_block.session.players[port].name, PPOM::NAME_LEN);
+        PPOM::u16ToUtf8(name, sizeof(name), matchName, PPOM::NAME_LEN);
         if (!name[0]) sprintf(name, "P%d", port + 1);
         sprintf(s.quitNotice, "%s quit", name);
         s.quitNoticeFrames = QUIT_NOTICE_FRAMES;

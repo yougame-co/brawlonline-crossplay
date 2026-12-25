@@ -374,14 +374,14 @@ void HotkeyScheduler::Run()
                              fmt::format("{}%", Config::Get(Config::MAIN_AUDIO_VOLUME))));
       };
 
-      // Volume
-      if (IsHotkey(HK_VOLUME_DOWN))
+      // Volume (not with a key that plays the game: by default Up and Down are the stick, too)
+      if (IsHotkey(HK_VOLUME_DOWN) && !HotkeyManagerEmu::IsPadKey(HK_VOLUME_DOWN))
       {
         settings.DecreaseVolume(3);
         ShowVolume();
       }
 
-      if (IsHotkey(HK_VOLUME_UP))
+      if (IsHotkey(HK_VOLUME_UP) && !HotkeyManagerEmu::IsPadKey(HK_VOLUME_UP))
       {
         settings.IncreaseVolume(3);
         ShowVolume();
@@ -516,15 +516,17 @@ void HotkeyScheduler::Run()
       if (IsHotkey(HK_TOGGLE_TEXTURES))
         Config::SetCurrent(Config::GFX_HIRES_TEXTURES, !Config::Get(Config::GFX_HIRES_TEXTURES));
 
-      Core::SetIsThrottlerTempDisabled(IsHotkey(HK_TOGGLE_THROTTLE, true));
+      // (Not in an online session, as the speed keys below.)
+      const bool no_limit = IsHotkey(HK_TOGGLE_THROTTLE, true) && !Gprb::InOnlineSession();
+      Core::SetIsThrottlerTempDisabled(no_limit);
 
-      if (IsHotkey(HK_TOGGLE_THROTTLE, true) && !Config::Get(Config::MAIN_AUDIO_MUTED) &&
+      if (no_limit && !Config::Get(Config::MAIN_AUDIO_MUTED) &&
           Config::Get(Config::MAIN_AUDIO_MUTE_ON_DISABLED_SPEED_LIMIT))
       {
         Config::SetCurrent(Config::MAIN_AUDIO_MUTED, true);
         AudioCommon::UpdateSoundStream(system);
       }
-      else if (!IsHotkey(HK_TOGGLE_THROTTLE, true) && Config::Get(Config::MAIN_AUDIO_MUTED) &&
+      else if (!no_limit && Config::Get(Config::MAIN_AUDIO_MUTED) &&
                Config::GetActiveLayerForConfig(Config::MAIN_AUDIO_MUTED) ==
                    Config::LayerType::CurrentRun)
       {
@@ -559,8 +561,11 @@ void HotkeyScheduler::Run()
       if (IsHotkey(HK_INCREASE_EMULATION_SPEED))
       {
         auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) + 0.1;
-        speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
-        Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
+        if (!Gprb::InOnlineSession())
+        {
+          speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
+          Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
+        }
         ShowEmulationSpeed();
       }
 

@@ -34,6 +34,7 @@ namespace
 {
 std::mutex s_mutex;  // guards everything below
 std::unique_ptr<User> s_user;
+std::atomic<User*> s_user_now{nullptr};  // s_user, for GetUser() without s_mutex
 std::unique_ptr<Matchmaking> s_matchmaking;
 SearchOptions s_last_search;
 bool s_searched = false;
@@ -178,6 +179,7 @@ User& GetUserLocked()
     s_user = std::make_unique<User>(File::GetUserPath(D_ONLINE_IDX) + "user.json",
                                     Config::GetAccountsUrl());
     s_user->ListenForLogIn();
+    s_user_now = s_user.get();
   }
   return *s_user;
 }
@@ -262,8 +264,13 @@ picojson::value EndpointsJson(const std::vector<Endpoint>& eps)
 }
 }  // namespace
 
+// Callers may hold a lock of their own (Rooms, the cross-play driver), so only the very first call
+// takes s_mutex. Otherwise: Rooms' lock, then s_mutex here; s_mutex, then s_session_gate in a search;
+// s_session_gate, then Rooms' lock in Ranked::OnSessionStart. Three threads could wait in a circle.
 User& GetUser()
 {
+  if (User* user = s_user_now.load())
+    return *user;
   std::lock_guard lk(s_mutex);
   return GetUserLocked();
 }
@@ -578,6 +585,7 @@ void Shutdown()
   {
     std::lock_guard lk(s_mutex);
     mm = std::move(s_matchmaking);
+    s_user_now = nullptr;
     user = std::move(s_user);
     threads = std::move(s_cleanup_threads);
     s_cleanup_threads.clear();

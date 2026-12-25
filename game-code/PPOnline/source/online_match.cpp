@@ -127,6 +127,9 @@ namespace OnlineMatch {
     static u8 s_matchQuitBy = 0;      // SESSION quitBy of the quit that ended the match
     static u8 s_matchQuitRunback = 0;
     static u8 s_matchQuitPorts = 0;   // 3-4 players: the ports that quit
+    // The players' names as the match was set up. A cross-play session has no match any more once a
+    // quit ended it, and Dolphin writes SESSION again without its names before afterMatch.
+    static u16 s_matchNames[PPOM::SESSION_PLAYERS][PPOM::NAME_LEN];
     // Unranked's quit without a pause (clientPause): marked on the operator, the match ended
     // once the session is over (tickMatch); frames since, for an end without one.
     static const u16 QUIT_MAX_FRAMES = 600;   // a quit's end without the session's (an older Dolphin)
@@ -800,6 +803,8 @@ namespace OnlineMatch {
         s_discFrames = -1;
         s_quitOp = NULL;
         s_matchQuitBy = s_matchQuitRunback = s_matchQuitPorts = 0;
+        for (int p = 0; p < PPOM::SESSION_PLAYERS; p++)
+            memcpy(s_matchNames[p], (void*)se.players[p].name, sizeof(s_matchNames[p]));
         s_clientQuit = s_hintPorts = s_startPorts = s_holdHintPorts = s_holdArmed = 0;
         s_clientQuitFrames = 0;
         memset(s_startFrames, 0, sizeof(s_startFrames));
@@ -988,7 +993,7 @@ namespace OnlineMatch {
             if ((s_matchQuitPorts >> p) & 1) quitter = p;
         }
         if (se.mode == PPOM::MODE_PAIR) OnlineMenu::pairRoomEnded();
-        else if (quitter >= 0) OnlineMenu::noteQuit(quitter);
+        else if (quitter >= 0) OnlineMenu::noteQuit(quitter, s_matchNames[quitter]);
         // (a replay's next game would only turn it back)
         if (!OnlineMenu::playsReplay()) restoreStandardCamera();
         backToCss(seq);
