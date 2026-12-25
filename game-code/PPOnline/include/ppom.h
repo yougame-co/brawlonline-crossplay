@@ -140,6 +140,7 @@ namespace PPOM {
     };
 
     const int CODE_LEN = 9;   // "ABCD#123" + NUL, UTF-16
+    const int CUP_CODE_LEN = 13;   // a tournament match code: 6 to 12 letters + NUL, UTF-16
     // LOCAL.directNumber with a zero prefix: the launcher's Play unranked / Play ranked, and v8's
     // replay playback.
     // QUEUE_TWOS (still v11): the launcher's Play 2v2, the 2V2 character select (a plugin without
@@ -159,7 +160,10 @@ namespace PPOM {
         u8 costume;
         u8 team;
         u16 code[CODE_LEN];   // opponent's connect code (Direct/Teams), else empty
-    };
+        // MODE_DIRECT: a tournament match code (`code` is empty then), else empty. Its own field, so
+        // no code is told apart by its length; after the older fields, which stay where they were.
+        u16 cupCode[CUP_CODE_LEN];
+    };                    // 0x30
 
     // 0xB3 GET_MATCH_STATE response payload (also the answer to FIND_OPPONENT).
     struct MatchState {
@@ -169,15 +173,17 @@ namespace PPOM {
         // Transfer progress; a 2v2 session that ended (mmState MM_IDLE, docs/design/2v2.md): 1 the
         // game searches again by itself, 2 back to the party's CSS, with errorText the line to show
         // ("bob left"), 0 otherwise.
+        // While MM_MATCHMAKING only, 1 means players are waiting on another version, 2 that the
+        // tournament match is played and its result is awaited (B opens the code box again).
         u8 percent;
         u16 peerName[NAME_LEN];
         u16 peerCode[CODE_LEN];
         u16 _pad;
-        u16 errorText[ERROR_LEN];
+        u16 errorText[ERROR_LEN];  // also the cup waiting line, score or final decision
     };
 
     // Slippi's scroll constants for FETCH_CODE_SUGGESTION (TextEntryScreen/AutoComplete.s).
-    enum Scroll { SCROLL_NONE = 0, SCROLL_OLDER = 1, SCROLL_NEWER = 2, SCROLL_RESET = 3 };
+    enum Scroll { SCROLL_NONE = 0, SCROLL_OLDER = 1, SCROLL_NEWER = 2, SCROLL_RESET = 3, SCROLL_APP = 4 };
 
     // 0xBE FETCH_CODE_SUGGESTION request payload (Slippi handleNameEntryLoad): the recent code
     // (direct-codes.json / teams-codes.json of the logged-in account) that starts with what was
@@ -186,19 +192,21 @@ namespace PPOM {
         u8 mode;          // MODE_DIRECT or MODE_TEAMS: which history
         u8 scroll;        // Scroll: 1 older (L), 2 newer (R), 3 reset (opened, typed, deleted)
         u8 inputLen;      // committed characters
-        u8 _pad;
+        u8 cupOnly;       // app-only player, no BO history
         u32 index;        // index of the current suggestion (from the last answer; 0 before any)
         u16 input[CODE_LEN];   // the committed characters, NUL after inputLen
     };                    // 0x1C
 
     // 0xBE response payload (cmd 0xBE, status 0).
     struct CodeSuggestion {
-        u8 found;         // 1: `code` is a recent code starting with the input (case-insensitive)
+        u8 found;         // 1 recent code, 2 private cup prefill from the app (never saved)
         u8 len;           // characters in `code`
-        u8 _pad[2];
+        u8 appLaunch;     // recheck for a late app hello while the keypad is untouched
+        u8 _pad;
         u32 index;        // the suggestion's index in the history (newest = 0); else the request's
-        u16 code[CODE_LEN];    // found: the whole code, upper-case ASCII; else the input echoed
-    };                    // 0x1C
+        u16 code[CODE_LEN];    // found 1: the whole code, upper-case ASCII; else the input echoed
+        u16 cupCode[CUP_CODE_LEN];   // found 2: the match code
+    };                    // 0x34
 
     // 0xE3 GET_RANK response payload (Slippi's RankInfo, ExiSlippi.h:159-167): this player's
     // rating, an Elo number, the change of the last ranked set, and the rank badge.
@@ -613,7 +621,9 @@ namespace PPOM {
         u8 potato;
         // Dolphin (still v11, this was padding): a 2v2 session between games (docs/design/2v2.md),
         // the seconds left to ready up for the next game (0: none running) and the ports (bits) locked
-        // in for it, this player's included; 0 outside one.
+        // in for it, this player's included; 0 outside one. A cross-play match of two: the seconds
+        // this player has left to pick once the opponent is done, and the own bit set while only the
+        // stage is still open (OnlineMenu's readyCountdown).
         u8 readySeconds;
         u8 readyPorts;
         // Dolphin (still v13, this was padding), every frame: the launcher's Gecko Codes that are
@@ -633,7 +643,12 @@ namespace PPOM {
         // Dolphin (still v15, this was padding), every frame: 1 = `aspect` is Options > Screen >
         // Standard's picture. A match is then drawn as Brawl's own 4:3 looks (local_aspect.cpp).
         u8 standard;
-        u8 _pad15[2];
+        // Dolphin (still v15, this was padding), every frame: MatchCamera::MATCH_ON and SET_ON, a
+        // cross-play match and an undecided tournament set (match_camera.h).
+        u8 crossPlay;
+        // Dolphin (still v15, this was padding), every frame: 1 = a tournament code is ready for the next
+        // code box (from the YouGame app, or the match just left). START joins with it.
+        u8 codeReady;
     };                    // 0x1A4
 
 

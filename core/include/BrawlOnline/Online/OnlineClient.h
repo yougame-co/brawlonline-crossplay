@@ -19,6 +19,10 @@
 
 #include "BrawlOnline/Online/Matchmaking.h"
 
+#ifdef BO_SHARED_POOL
+namespace OmcKit::PPOM { struct SharedTarget; }
+#endif
+
 namespace Online
 {
 class User;
@@ -68,8 +72,27 @@ struct MatchState
   std::optional<Match> match;
   std::string handoff;  // "", "started", "kept", "failed"
   SessionStatus session;
+  std::string cup_line;  // safe CSS notice or score, never the seat code
+  bool cup_played = false;  // the set is over and reported: B opens the code box again
+#ifdef BO_SHARED_POOL
+  bool paired_twos = false;  // shared party returns to the CSS even after a void
+  bool other_version = false;
+#else
+  static constexpr bool paired_twos = false, other_version = false;
+#endif
 };
 MatchState GetMatchState();
+#ifdef BO_SHARED_POOL
+void PollCupReturn();  // character select only, after an interrupted game
+// The question before anything ends the player's tournament match or its wait, or null. Any thread.
+const char* CupLeaveQuestion();
+// This tournament code's match is played or decided: don't offer the code again.
+bool CupCodeOver(const std::string& code);
+// Snapshot the game's wait. Take only that generation, before BO finds a peer.
+OmcKit::PPOM::SharedTarget SharedSearch(u64 take = 0);
+// The player's opt-in for every supported mode. Off until the window says so.
+void AllowShared(bool on);
+#endif
 // The mode of the search running (or connected, until Cleanup), if any. Lock-free: the loop top
 // reads it every frame (SpeedCheck).
 std::optional<Matchmaking::Mode> SearchMode();
