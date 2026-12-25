@@ -1,0 +1,107 @@
+{
+  "claim": "e12f8b6883d7c1aba3eeaf6e70c88938",
+  "issuer": "pool.example",
+  "deadline": 1800001200,
+  "game": "22222222-2222-4222-8222-222222222222",
+  "code": "abcdef",
+  "matchId": "1db4b5f1-bf5b-4947-81ce-7f28fb1c2840",
+  "revision": 8,
+  "compatibility": "omc-1:pplus-ffa:b0123456789abcdef:t:yg",
+  "mode": "ffa",
+  "k": 4,
+  "min": 4,
+  "maxLocal": 1,
+  "declaration": {
+    "id": "ffa",
+    "pool": "omc-1:pplus-ffa",
+    "players": 4,
+    "teams": 4,
+    "minPeers": 4,
+    "maxPeers": 4,
+    "profile": "examplegame",
+    "omcProfile": "examplegame@0",
+    "portTeams": [
+      255,
+      255,
+      255,
+      255
+    ],
+    "major": 1,
+    "codeRoom": true,
+    "home": "22222222-2222-4222-8222-222222222222",
+    "policy": "void_all",
+    "queue": 0,
+    "friends": 1,
+    "replay": 0
+  },
+  "peers": [
+    {
+      "player": "machine-9",
+      "playerKey": "",
+      "session": "",
+      "fingerprint": ""
+    },
+    {
+      "player": "machine-8",
+      "playerKey": "",
+      "session": "",
+      "fingerprint": ""
+    },
+    {
+      "player": "machine-7",
+      "playerKey": "",
+      "session": "",
+      "fingerprint": ""
+    },
+    {
+      "player": "machine-6",
+      "playerKey": "",
+      "session": "",
+      "fingerprint": ""
+    }
+  ],
+  "rows": [
+    {
+      "port": 0,
+      "peer": 0,
+      "seat": 0,
+      "team": 255
+    },
+    {
+      "port": 1,
+      "peer": 1,
+      "seat": 0,
+      "team": 255
+    },
+    {
+      "port": 2,
+      "peer": 2,
+      "seat": 0,
+      "team": 255
+    },
+    {
+      "port": 3,
+      "peer": 3,
+      "seat": 0,
+      "team": 255
+    }
+  ],
+  "rosterHash": "881cd9415de8b5c21160b5ea135b681a680e24d718d1d67cb5cc0fbc86eb1b97",
+  "pool": "omc-1:pplus-ffa",
+  "teams": [
+    255,
+    255,
+    255,
+    255
+  ],
+  "slug": "examplegame",
+  "room": "abcdef",
+  "queue": "private",
+  "ids": [
+    "machine-9",
+    "machine-8",
+    "machine-7",
+    "machine-6"
+  ],
+  "rosterDigest": "881cd9415de8b5c21160b5ea135b681a680e24d718d1d67cb5cc0fbc86eb1b97"
+}
