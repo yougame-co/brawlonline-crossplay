@@ -17,6 +17,7 @@
 #include "BrawlOnline/Online/GameBuild.h"
 #include "BrawlOnline/Rollback/GameplaySession.h"
 #include "BrawlOnline/Rollback/PeerData.h"
+#include "SharedPool.h"
 
 namespace Online::GameSetup
 {
@@ -190,7 +191,7 @@ Extras PlayerExtras()
 {
   Extras out;
   for (int p = 0; p < MAX_PORTS; ++p)
-    out[p] = Gprb::Session::GetPlayerExtra(p);
+    out[p] = OmcKit::PPOM::PlayerExtra(p);
   return out;
 }
 
@@ -302,7 +303,7 @@ Locks PlayerLocks()
 {
   Locks out;
   for (int p = 0; p < MAX_PORTS; ++p)
-    out[p] = Gprb::Session::GetPlayerLock(p);
+    out[p] = OmcKit::PPOM::PlayerLock(p);
   return out;
 }
 
@@ -1151,7 +1152,7 @@ void OnGameRestarting(u32 session_game, u16 stage, u16 asl)
 
 bool Act(u8 kind, u16 asl)
 {
-  const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
+  const Gprb::Session::Lobby lobby = OmcKit::PPOM::Lobby();
   const Extras extras = PlayerExtras();
   const Locks locks = PlayerLocks();
   std::optional<picojson::object> publish;
@@ -1218,10 +1219,10 @@ bool Act(u8 kind, u16 asl)
 
 View Current()
 {
-  const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
+  const Gprb::Session::Lobby lobby = OmcKit::PPOM::Lobby();
   const Extras extras = PlayerExtras();
   const Locks locks = PlayerLocks();
-  const Gprb::Session::LinkRoundTrip link = Gprb::Session::GetLinkRoundTrip();
+  const Gprb::Session::LinkRoundTrip link = OmcKit::PPOM::RoundTrip();
   View v;
   bool play_at_ping = false;
   std::optional<picojson::object> publish;
@@ -1289,6 +1290,7 @@ View Current()
         v.text = fmt::format("Waiting on {} ({})", waiting, v.seconds);
       }
       s_last_view = v;
+      OmcKit::PPOM::Publish(v, {}, -1, 0);
       return v;
     }
     // P+ is character first (the user's, 2026-10-19): the characters on the CSS, then the stage
@@ -1455,6 +1457,7 @@ View Current()
   {
     std::lock_guard lk(s_mutex);
     s_last_view = v;
+    OmcKit::PPOM::Publish(v, s_actions, s_ping.own_ms, static_cast<u8>(s_ping.answer));
     publish = ToPublish(v.game);
   }
   if (publish)

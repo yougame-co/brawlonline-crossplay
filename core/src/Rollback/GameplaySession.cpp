@@ -12136,6 +12136,7 @@ void PinSubstage(Core::System& system, bool file_load, std::string_view when)
 // (ShowWait); else inside one (the stage's constructor).
 MatchStart ApplyMatchStart(Core::System& system, std::string_view when, bool at_loop_top)
 {
+  BrawlOnline::PrepareSnapshotMemory(s.net_opts.region_set == "whole");
   const Guest g(system.GetMemory());
   if (s.net_opts.pair_room)
     s_pair_scene = true;

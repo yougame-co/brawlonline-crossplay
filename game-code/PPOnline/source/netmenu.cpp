@@ -422,6 +422,7 @@ namespace NetMenu {
             u8* tex = Labels::boundTexture(*(u8**)(obj + 8), BUTTONS[i].tex);
             const s16* b = BUTTONS[i].box;
             const char* text = g_anyonePage ? ANYONE_TEXT[i] : BUTTONS[i].text;
+            if (!g_anyonePage && i == 1) text = OnlineMenu::appSinglesOnly() ? "CUP\nMATCH" : "DIRECT\n/ CUP";
             // Black letters on a white rim whatever the label's format: P+'s are RGB5A3, vanilla
             // Brawl's (vBrawl's menus: "Basic Brawl") IA4 with black letters.
             if (tex && Labels::render(tex, text, b[0], b[1], b[2], b[3], 2, true)) drawn++;
@@ -579,6 +580,11 @@ namespace NetMenu {
     static int anybodyUpdate(u8* page)
     {
         OnlineMenu::menuPageRunning(page);
+        // Without a BO account the middle button opens only the cup keypad.
+        const u16 cursor = *(u16*)(page + 0x42);
+        if ((PPOM::g_block.debug.cfg & PPOM::CFG_WIFI_HOOKS) && OnlineMenu::appSinglesOnly() &&
+            (g_anyonePage ? cursor == 2 : cursor != 1))
+            OnlineMenu::blockLockedMode();
         int r = s_origAnybodyUpdate(page);
         // The pill's ScnMdl fills its texture copies from the model after the page has opened:
         // keep them on our images (only the three original images are matched; cheap).

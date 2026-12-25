@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "BrawlOnline/Online/Rooms.h"
+#include "SharedPool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -286,6 +287,17 @@ struct State
 
 std::mutex s_mutex;
 State s;
+OmcKit::PPOM::SharedRooms s_shared_rooms;
+std::atomic<bool> s_room_playing{false};
+std::string s_leaving_mirror;
+bool s_mirror_leave_pending = false;
+
+void CloseSharedRoom()
+{
+  s_shared_rooms.Close();
+  s_room_playing = false;
+}
+
 // s.screen, for readers that must not wait for s_mutex (OnlineScreen).
 std::atomic<u8> s_screen_now{0};
 std::thread s_thread;
@@ -331,6 +343,7 @@ void SetError(std::string text, std::chrono::seconds shown = ERROR_SHOWN)
 void ClearRoom()
 {
   // under s_mutex
+  s_shared_rooms.NativeLeft();
   s.view.reset();
   s.sent_skin.clear();
   s.back_wins.reset();
@@ -515,6 +528,8 @@ void Handle(const Message& m, Actions* a, Clock::time_point now)
   case Message::Kind::RoomState:
   {
     const View& v = *m.view;
+    if (OmcKit::PPOM::BuiltIn && s_leaving_mirror == v.code)
+      return;
     s.rejoining_twos = false;
     if (s.pending && s.pending->op == Op::Create && !s.create_left.empty() && v.code == s.create_left)
     {
@@ -523,6 +538,7 @@ void Handle(const Message& m, Actions* a, Clock::time_point now)
     }
     s.create_left.clear();
     const bool new_room = !s.view || s.view->code != v.code;
+    s_shared_rooms.NativeState(v, s.pending && s.pending->op == Op::Create);
     s.view = v;
     // The room's game is over: mm has added its wins to the members'.
     if (new_room || v.status != Status::InGame)
@@ -605,6 +621,8 @@ void Handle(const Message& m, Actions* a, Clock::time_point now)
     SetError(m.error);
     return;
   case Message::Kind::RoomLeft:
+    if (m.code.empty() || m.code == s_leaving_mirror)
+      s_leaving_mirror.clear();
     Log(fmt::format("room-left {}{}", m.code, m.reason.empty() ? "" : ": " + m.reason));
     if (s.view && (m.code.empty() || m.code == s.view->code))
     {
@@ -634,6 +652,7 @@ void Handle(const Message& m, Actions* a, Clock::time_point now)
       Log("room-start: sitting this game out");
       return;
     }
+    s_shared_rooms.Withdraw();
     s.rg = RoomGame{};
     s.rg.active = true;
     s.rg.code = m.code;
@@ -735,6 +754,8 @@ void OnDropped(Clock::time_point now, const std::string& why, bool count)
     s.attempts = 0;
   const bool was_online = s.conn == Conn::Online;
   s.conn = Conn::Down;
+  s_leaving_mirror.clear();
+  s_mirror_leave_pending = false;
   if (count)
     ++s.drops;
   if (!why.empty())
@@ -1037,7 +1058,9 @@ void DecideLaunch(const DolphinBusy& busy, bool logged_in, const std::string& ow
     return;
   const Launch l = *s.launch;
   const Screen screen = static_cast<Screen>(s.screen);
-  const bool dolphin_busy = busy.searching || busy.session || busy.in_match || s.rg.active;
+  const bool dolphin_busy = busy.searching || busy.session || busy.in_match || s.rg.active ||
+                            s_shared_rooms.Playing() ||
+                            (!s_shared_rooms.Hosting() && s_shared_rooms.Wait().generation);
   // A game switch's reboot: its own Play waits for the new game's boot (the old game, still
   // stopping, shows its search's screen, which would refuse it; board card 1403, 2026-12-09).
   if (l.game_switch && GameSwitchKept::RebootBeforeBoot())
@@ -1690,6 +1713,7 @@ void Thread()
       }
       if (!logged_in && was_logged_in)
       {
+        CloseSharedRoom();
         s.pending.reset();
         s.pending_launch.clear();
         ClearRoom();
@@ -1905,6 +1929,14 @@ void Thread()
       }
       if (host && s.conn == Conn::Online)
       {
+        // A rapid exit and re-create must not leave the new room.
+        if (std::exchange(s_mirror_leave_pending, false))
+        {
+          Request leave;
+          leave.op = Op::Leave;
+          Send(peer, *RequestJson(leave));
+          ++s.sent;
+        }
         // A create or join waiting for the connection goes first; then the queued ops.
         if (s.pending && !s.pending_sent)
         {
@@ -1959,7 +1991,8 @@ void Thread()
         // The lock-in -> room-ready, when it differs from what the server shows. A 2v2 party:
         // only on the party's CSS, never while its 2v2 search or group runs (the lock-ins are then
         // the 2v2 session's own; mm takes the search's ticket as the ready).
-        if (s.phase == Phase::In && s.view && !s.rg.active && now >= s.next_ready &&
+        if (s.phase == Phase::In && s.view && !s.rg.active &&
+            (!s_shared_rooms.Group() || s_shared_rooms.HostStart()) && now >= s.next_ready &&
             !(s.view->twos && twos_busy))
         {
           const View& v = *s.view;
@@ -1968,12 +2001,14 @@ void Thread()
                            (v.status == Status::InGame && me && !me->in_game);
           // Never a ready while sitting out: mm would take it as playing again, and the host's SIT
           // OUT on a ready player would be undone by the lock-in the game has not taken back yet.
-          const bool want_ready = s.lock_ready && s.lock_game == (s.game & 0xFF) &&
+          const bool current = s_shared_rooms.HostStart() ? s_shared_rooms.Locked(s.lock_game) :
+                                                            s.lock_game == (s.game & 0xFF);
+          const bool want_ready = s.lock_ready && current && s_shared_rooms.NativeReady(s.lock_game) &&
                                   s.lock_char != 0xFF && !(me && me->sitting_out);
           // Not ready: the coin placed on the CSS (the game's lock-in without its ready), shown to
           // the others; none while it is in the hand. Only to an mm that shows it (an older one
           // keeps no pick, so it would be sent again and again).
-          const bool placed = s.lock_game == (s.game & 0xFF) && s.lock_char != 0xFF &&
+          const bool placed = current && s.lock_char != 0xFF &&
                               (want_ready || v.sit_out_known);
           const std::optional<u8> want_char =
               placed ? std::optional<u8>(s.lock_char) : std::nullopt;
@@ -2039,13 +2074,15 @@ void Thread()
         // meanwhile, and the party can be Waiting then (a player searching again after the group
         // ended, the partner not), where leaving it failed the search ("You are not in this
         // party.", bug #262).
-        if (s.phase == Phase::In && s.view && !s.rg.active && s.view->status == Status::Waiting &&
+        if (s.phase == Phase::In && s.view && !s.rg.active && !s_shared_rooms.Playing() &&
+            s.view->status == Status::Waiting &&
             !(s.view->twos && twos_busy) && s.away_since &&
             now - *s.away_since >
                 (s.screen == static_cast<u8>(Screen::OnlineBusy) ? AWAY_LEAVE_BUSY : AWAY_LEAVE))
         {
           Request r;
           r.op = Op::Leave;
+          s_shared_rooms.NativeLeft();
           Send(peer, *RequestJson(r));
           ++s.sent;
           RestartAway();
@@ -2125,6 +2162,7 @@ void Start()
         return;
       {
         std::lock_guard lk(s_mutex);
+        CloseSharedRoom();
         if (s.phase == Phase::None && !s.pending && s.rejoin.empty())
           return;
         if (s.rg.active && Config::Get(Config::ONLINE_SESSION_BACKEND) == "netplay")
@@ -2148,6 +2186,7 @@ void OnBoot()
   GameSwitchKept::OnBoot();
   {
     std::lock_guard lk(s_mutex);
+    CloseSharedRoom();
     s.reached_menus = false;
     s.screen = static_cast<u8>(Screen::Unknown);
     s_screen_now.store(s.screen, std::memory_order_relaxed);
@@ -2231,6 +2270,72 @@ RulesetListSnapshot RulesetList()
   return snap;
 }
 
+#ifdef BO_SHARED_POOL
+void AllowSharedRooms(bool enabled)
+{
+  std::lock_guard lk(s_mutex);
+  const bool mirrored_guest = s.view && s_shared_rooms.Hosting() && s.view->you != s.view->host;
+  if (s_shared_rooms.Poll(enabled, s.view ? &*s.view : nullptr,
+                          s.lock_ready && s.lock_char != 0xFF, s.lock_game))
+  {
+    if (mirrored_guest)
+    {
+      // roomClosed ends both guest seats, even before the socket closes.
+      s_leaving_mirror = s.view->code;
+      s_mirror_leave_pending = true;
+      ClearRoom();
+    }
+    ++s.serial;  // Snapshot carries the join notice as a normal status line.
+  }
+  s_room_playing = s_shared_rooms.Playing() || s_shared_rooms.Group();
+}
+
+bool SharedRoomPlaying()
+{
+  return s_room_playing;
+}
+
+void BackSharedRoom()
+{
+  std::lock_guard lk(s_mutex);
+  // The ordinary room CSS uses B to unlock first. Only an unlocked B leaves.
+  if ((s.lock_ready && s_shared_rooms.Locked(s.lock_game)) || !s_shared_rooms.Back())
+    return;
+  s_room_playing = false;
+  if (s.view)
+  {
+    s.outbox.push_back(Request{.op = Op::Leave});
+    ClearRoom();
+  }
+  SetError("Left the room.");
+  Log("left shared room");
+}
+
+OmcKit::PPOM::SharedTarget SharedRoomSearch(u64 take)
+{
+  std::lock_guard lk(s_mutex);
+  if (s.pending || s.rg.active || (s_shared_rooms.Playing() && !s_shared_rooms.Group()))
+    return {};
+  if (!take)
+    return s_shared_rooms.Wait();
+  const auto target = s_shared_rooms.Take(take, s.view);
+  if (!target.generation)
+    return {};
+  if (s.view && target.seats == 2)
+  {
+    // This lock also protects room-state. A native arrival already seen
+    // cannot lose to the shared link. Ignore in-flight updates until left.
+    s_leaving_mirror = s.view->code;
+    s_mirror_leave_pending = true;
+    ClearRoom();
+  }
+  s_room_playing = true;
+  Log(target.seats == 4 ? "shared group room connected" : "shared 1v1 room connected");
+  ++s.serial;
+  return target;
+}
+#endif
+
 void Submit(const Request& request)
 {
   if (request.op == Op::Poll)
@@ -2240,15 +2345,31 @@ void Submit(const Request& request)
   // A new request: the last error goes.
   s.error.clear();
   ++s.serial;
+  if (request.op == Op::Leave || request.op == Op::Join || request.op == Op::Create)
+    CloseSharedRoom();
+  else if (s_shared_rooms.Command(request) || s_shared_rooms.Playing() ||
+           (s_shared_rooms.Group() && !s.view))
+    return;
+  else if (request.op != Op::Team && request.op != Op::RulesetList)
+    s_shared_rooms.Withdraw();  // don't race an unacknowledged change of rules or seats
   switch (request.op)
   {
   case Op::Create:
   case Op::Join:
   {
     s.leave_before_pending = false;  // the player's own create / join replaces the launcher's
+    if (request.op == Op::Join && !s.pending && !s.view && !s.rg.active &&
+        s_shared_rooms.Join(request.code))
+    {
+      s.rejoin.clear();
+      return;
+    }
     if (request.op == Op::Join && !NormalizeRoomCode(request.code))
     {
-      Log(fmt::format("join '{}': not a room code", request.code));
+      if constexpr (OmcKit::PPOM::BuiltIn)
+        Log("join: not a room code");
+      else
+        Log(fmt::format("join '{}': not a room code", request.code));
       SetError(TEXT_NOT_FOUND);
       return;
     }
@@ -2367,6 +2488,27 @@ Snapshot GetSnapshot()
   }
   snap.text = std::move(text);
   snap.error = error;
+  if (!s_shared_rooms.Snapshot(snap))
+  {
+    s_room_playing = false;
+    // A creator with no room and no error otherwise stays on "Creating
+    // room". Use the game's existing disconnect line and unlock entry.
+    SetError(TEXT_PLAYERS_LOST);
+    snap.text = s.error;
+    snap.error = true;
+  }
+  // Mesh SELECT carries the other three coins. Our own room coin is already
+  // here, even before the fourth player joins. Never reuse last game's lock.
+  if (s_shared_rooms.Group() && snap.view && s.lock_game == snap.game && s.lock_char != 0xFF)
+  {
+    auto& me = *snap.view->slots[snap.view->you - 1].player;
+    if (!me.character)
+    {
+      me.character = s.lock_char;
+      me.costume = s.lock_costume;
+      me.ready = s.lock_ready;
+    }
+  }
   snap.serial = s.serial;
   return snap;
 }

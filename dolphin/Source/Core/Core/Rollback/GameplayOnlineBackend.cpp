@@ -15,6 +15,9 @@
 #include "Core/Core.h"
 #include "BrawlOnline/Rollback/GameplaySession.h"
 #include "Core/Rollback/MachineSession.h"
+#ifdef BO_SHARED_POOL
+#include "OmcKitSession.h"
+#endif
 
 namespace Gprb
 {
@@ -249,6 +252,11 @@ std::unique_ptr<Online::SessionBackend> MakeOnlineBackend()
 
 bool InOnlineSession()
 {
+#ifdef BO_SHARED_POOL
+  // (A cross-play match has no lobby here: the shared library runs it, from its search to its end.)
+  if (OmcKit::GameSession::Owned())
+    return true;
+#endif
   return Machine::IsArmed() || Session::GetLobby().active;
 }
 

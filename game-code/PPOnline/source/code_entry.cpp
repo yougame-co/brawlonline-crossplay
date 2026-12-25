@@ -21,7 +21,7 @@
 //     the alphabet page's first key is '#' (its "@()^:;" label hidden, a "＃" printed on it in
 //     the game's font); typing '#' turns to the digits page at once, and erasing the '#' turns
 //     back to the letters. The page key is not used. A key that cannot be valid where the
-//     cursor is (a letter after four letters, '#' before two letters or a second time, a digit
+//     cursor is (Direct also accepts 6-12 letters for a cup, '#' only after 2-4 letters, a digit
 //     after four digits, the symbol keys) plays the error sound; the symbol keys' labels are
 //     hidden. A digit is committed at once (no multi-tap on single-character keys, so "11"
 //     needs no move off the key and back). The keys' strings, labels and the page list are
@@ -79,8 +79,9 @@ namespace CodeEntry {
     static const u32 NAME_TEXT = 0x8067406C;
 
     const int CODE_CHARS = 8;           // Slippi: CONNECT_CODE_LENGTH 8, '#' included
+    const int CUP_CHARS = PPOM::CUP_CODE_LEN - 1;   // Direct: a tournament match code's letters
 
-    static char s_buf[64];              // the keypad's text (UTF-8 full-width, 8 x 3 bytes + NUL)
+    static char s_buf[64];              // the keypad's text (UTF-8 full-width, 12 x 3 bytes + NUL)
     static char s_out[64];              // what the game would copy to the name tag
     static bool s_active = false;
     static bool s_room = false;         // room-code mode (Join Room), or the ruleset mode below
@@ -173,9 +174,12 @@ namespace CodeEntry {
         if (key == KEY_PAGE || key < 1 || key > 11) return false;
         if (page == PAGE_ALPHA) {
             if (key == 10 || key == 11) return false;   // !?&%$ and .,/~
-            if (key == KEY_HASH) return !c.hash && c.letters >= MIN_LETTERS && c.len < CODE_CHARS;
+            if (key == KEY_HASH) return !OnlineMenu::appSinglesOnly() && !c.hash &&
+                c.letters >= MIN_LETTERS && c.letters <= MAX_LETTERS && c.len < CODE_CHARS;
             if (cycles) return true;
-            return !c.hash && c.letters < MAX_LETTERS && c.len < CODE_CHARS;
+            // Direct takes a tournament match code too. YouGame judges its length.
+            const int max = OnlineMenu::currentMode() == PPOM::MODE_DIRECT ? CUP_CHARS : MAX_LETTERS;
+            return !c.hash && c.letters < max;
         }
         if (page == PAGE_DIGITS) {
             if (key == 10) return false;                // -+x=
@@ -276,6 +280,7 @@ namespace CodeEntry {
     static const ObjFrameFn s_setFrame = (ObjFrameFn)0x800B7798;               // MuObject frame (selector, underline)
     static const u8 SUGGESTION_GREY[4] = {0x8E, 0x91, 0x96, 0xFF};
     static const char* const PLACEHOLDER = "PLYR#123";   // the empty field's placeholder
+    static const char* const CUP_PLACEHOLDER = "KFQ-BTX";
     static const char* const ROOM_PLACEHOLDER = "KFQB";   // room-code mode's
     static const char* const RULESET_PLACEHOLDER = "NQRBTW";   // ruleset mode's
     // The placeholder: the suggestion's grey at half opacity (a hint, not something Z takes).
@@ -287,6 +292,8 @@ namespace CodeEntry {
     static u32 s_sugSeq = 0;            // the 0xBE in flight (0 = none)
     static u32 s_sugIgnore = 0;         // in flight from an earlier keypad: drop its payload
     static u32 s_sugWait = 0;
+    static bool s_appCheck, s_appLaunch, s_untouched;
+    static u32 s_appFrames;
     static u8 s_sugQueue[8];
     static int s_sugQueued = 0;
     static char s_lastBuf[64];          // the keypad's text when we last looked
@@ -334,9 +341,16 @@ namespace CodeEntry {
         memset(&req, 0, sizeof(req));
         char in[16];
         int n = decodeFullWidth(s_buf, in, CODE_CHARS);
+        if (OnlineMenu::currentMode() == PPOM::MODE_DIRECT &&
+            ((n > MAX_LETTERS && !shapeOf(s_buf).hash) || (OnlineMenu::appSinglesOnly() && n))) {
+            s_sugFound = false;
+            return;
+        }
         req.mode = (u8)OnlineMenu::currentMode();
         req.scroll = scroll;
+        s_appCheck = scroll == PPOM::SCROLL_APP;
         req.inputLen = (u8)n;
+        req.cupOnly = OnlineMenu::appSinglesOnly() ? 1 : 0;
         req.index = s_sugIndex;
         PPOM::asciiToU16(req.input, in, PPOM::CODE_LEN);
         s_sugSeq = PPOM::post(PPOM::CMD_FETCH_CODE_SUGGESTION, &req, sizeof(req));
@@ -355,6 +369,8 @@ namespace CodeEntry {
         if (s_sugQueued < (int)sizeof(s_sugQueue)) s_sugQueue[s_sugQueued++] = scroll;
     }
 
+    static void selectKey(u8* helper, int key);
+    static void setText(u8* helper, const char* utf8);
     void onSuggestion(const PPOM::Response& r)
     {
         if (!s_sugSeq || r.seq != s_sugSeq) return;
@@ -363,9 +379,23 @@ namespace CodeEntry {
         if (seq != s_sugIgnore && s_active) {
             if (r.status == 0) {
                 const PPOM::CodeSuggestion& c = *(const PPOM::CodeSuggestion*)r.payload;
-                s_sugIndex = c.index;
-                s_sugFound = c.found != 0;
-                PPOM::u16ToAscii(s_sugCode, c.code, sizeof(s_sugCode));
+                s_appLaunch = c.appLaunch != 0;
+                if (!s_appCheck || c.found == 2) {
+                    s_sugIndex = c.index;
+                    s_sugFound = c.found == 1 && !OnlineMenu::appSinglesOnly();
+                    PPOM::u16ToAscii(s_sugCode, c.code, sizeof(s_sugCode));
+                }
+                if (c.found == 2 && !s_room && OnlineMenu::currentMode() == PPOM::MODE_DIRECT &&
+                    s_helper && s_untouched && !s_buf[0] && c.cupCode[0]) {
+                    s_untouched = false;
+                    char cup[PPOM::CUP_CODE_LEN];
+                    PPOM::u16ToAscii(cup, c.cupCode, sizeof(cup));
+                    char fw[40];
+                    toFullWidth(cup, fw);
+                    setText(s_helper, fw);
+                    selectKey(s_helper, KEY_OK);
+                }
+                if (c.found == 2) memset(s_sugCode, 0, sizeof(s_sugCode));
             } else {
                 s_sugFound = false;   // a Dolphin without recent codes: no suggestions
             }
@@ -400,7 +430,8 @@ namespace CodeEntry {
     {
         const char* tail = suggestionTail();
         // The empty field without a suggestion shows the placeholder, in the same grey.
-        if (!s_buf[0] && !*tail) tail = s_ruleset ? RULESET_PLACEHOLDER : s_room ? ROOM_PLACEHOLDER : PLACEHOLDER;
+        if (!s_buf[0] && !*tail) tail = s_ruleset ? RULESET_PLACEHOLDER : s_room ? ROOM_PLACEHOLDER :
+            OnlineMenu::appSinglesOnly() ? CUP_PLACEHOLDER : PLACEHOLDER;
         char want[64];
         int n = 0;
         for (const char* p = s_buf; *p && n < 40; p++) want[n++] = *p;
@@ -414,11 +445,27 @@ namespace CodeEntry {
         u32 win = *(u32*)(helper + 0x70);
         s_beginPrint(msg, win);
         void* m = msg->m_message;
-        if (s_buf[0]) s_msgPrintf(m, "%s", s_buf);
+        const CodeShape shape = shapeOf(s_buf);
+        if (!s_room && OnlineMenu::currentMode() == PPOM::MODE_DIRECT && !shape.hash && shape.len > 4) {
+            // The dashes are visual only, as a match code is read aloud: KFQ-BTX, KFQB-TXWZ (the
+            // kit's Cup::Grouped).
+            char plain[16], shown[20], fw[56];
+            const int len = decodeFullWidth(s_buf, plain, CUP_CHARS);
+            const int group = len <= 6 ? 3 : 4;
+            int o = 0;
+            for (int i = 0; i < len; i++) {
+                if (i && i % group == 0) shown[o++] = '-';
+                shown[o++] = plain[i];
+            }
+            shown[o] = 0;
+            toFullWidth(shown, fw);
+            s_msgPrintf(m, "%s", fw);
+        } else if (s_buf[0]) s_msgPrintf(m, "%s", s_buf);
         if (*tail) {
             char fw[40];
             toFullWidth(tail, fw);
-            const u8* grey = (tail == PLACEHOLDER || tail == ROOM_PLACEHOLDER || tail == RULESET_PLACEHOLDER) ? PLACEHOLDER_GREY : SUGGESTION_GREY;
+            const u8* grey = (tail == PLACEHOLDER || tail == ROOM_PLACEHOLDER ||
+                tail == RULESET_PLACEHOLDER || tail == CUP_PLACEHOLDER) ? PLACEHOLDER_GREY : SUGGESTION_GREY;
             s_msgColorTop(m, grey);
             s_msgColorBottom(m, grey);
             s_msgPrintf(m, "%s", fw);
@@ -708,8 +755,9 @@ namespace CodeEntry {
         patchKeys(helper);
         patchLabels(helper);
         s_lastKey = -1;
-        ((KeypadOpenFn)(NAME_TEXT + 0x5A8))(helper, NULL, s_buf, s_room ? roomChars() : CODE_CHARS);
-        // The text field is sized for Brawl's 5-character names: let the font narrow to fit 8.
+        ((KeypadOpenFn)(NAME_TEXT + 0x5A8))(helper, NULL, s_buf, s_room ? roomChars() :
+            OnlineMenu::currentMode() == PPOM::MODE_DIRECT ? CUP_CHARS : CODE_CHARS);
+        // The text field is sized for Brawl's 5-character names: let the font narrow to fit.
         MuMsg* msg = *(MuMsg**)(helper + 0x64);
         if (msg) msg->setFontWidthModeAuto(*(u32*)(helper + 0x70));
         ((SetHandModeFn)(SEL_CHAR_TEXT + 0x1A348))(hand, 8, s_port);
@@ -723,6 +771,9 @@ namespace CodeEntry {
         s_sugIndex = 0;
         s_sugQueued = 0;
         s_sugIgnore = s_sugSeq;   // an answer for an earlier keypad may still come
+        s_untouched = !s_room && OnlineMenu::currentMode() == PPOM::MODE_DIRECT;
+        s_appLaunch = false;
+        s_appFrames = 0;
         s_lastBuf[0] = 0;
         s_drawn[0] = 1;
         s_drawn[1] = 0;
@@ -759,6 +810,9 @@ namespace CodeEntry {
     {
         s_startPressed = startPressed;
         if (!s_active) return;
+        // A slow app hello must never overwrite a partial entry or a deliberate erase.
+        if (s_untouched && s_appLaunch && !s_sugSeq && !s_buf[0] && ++s_appFrames % 60 == 0)
+            sugSend(PPOM::SCROLL_APP);
         if (s_sugSeq && ++s_sugWait > 120) {
             // no answer for 2 s (lost): ask again for the current text
             s_sugSeq = 0;
@@ -786,8 +840,13 @@ namespace CodeEntry {
             finish();
             PPOM::g_block.debug.scratch[4] = ok ? 2 : 3;
             char code[16];
-            decodeFullWidth(s_buf, code, CODE_CHARS);
+            decodeFullWidth(s_buf, code, CUP_CHARS);
             if (ok && code[0]) OnlineMenu::codeEntered(code);
+            memset(code, 0, sizeof(code));
+            memset(s_buf, 0, sizeof(s_buf));
+            memset(s_lastBuf, 0, sizeof(s_lastBuf));
+            memset(s_drawn, 0, sizeof(s_drawn));
+            memset(s_out, 0, sizeof(s_out));
         }
     }
 
@@ -809,6 +868,7 @@ namespace CodeEntry {
         const u32 A = 0x100, Z = 0x10, R = 0x20, L = 0x40;
         u32 trig = *pressed;
         if (trig & (L | R | Z)) {
+            s_untouched = false;
             // Recent codes: L older, R newer, Z take it (see above). The keypad has no use
             // for these buttons; take them out of its pad copy all the same.
             *pressed &= ~(L | R | Z);
@@ -858,6 +918,7 @@ namespace CodeEntry {
             // plain text; ask for the newest code that starts with the new text (Slippi
             // OnEnterText.asm / OnBPressAutoComplete.asm: scroll reset).
             if (strcmp(s_buf, s_lastBuf) != 0) {
+                s_untouched = false;
                 if (typedKey >= 0) {
                     s_lastKey = typedKey;
                     // Single-character keys ('#', the digits) commit at once: pressing the same

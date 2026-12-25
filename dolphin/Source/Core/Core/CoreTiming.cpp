@@ -27,6 +27,7 @@
 #include "Core/Rollback/FrameProfile.h"
 #include "Core/Rollback/PresentStats.h"
 #include "Core/System.h"
+#include "OmcKit.h"
 #include "Core/Rollback/MachineSession.h"
 
 #include "VideoCommon/Fifo.h"
@@ -479,7 +480,7 @@ TimePoint CoreTimingManager::CalculateTargetHostTimeInternal(s64 target_cycle)
 
 bool CoreTimingManager::IsSpeedUnlimited() const
 {
-  return m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled() ||
+  return OmcKit::OwnsPacing() || m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled() ||
          m_rollback_resimulating || m_rollback_load_wait ||
          m_load_fast_forward.load(std::memory_order_relaxed);
 }

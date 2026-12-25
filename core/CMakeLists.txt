@@ -17,6 +17,7 @@ add_library(brawl_online_core STATIC
   include/BrawlOnline/Online/Ipv6.h
   include/BrawlOnline/Online/MatchRules.h
   include/BrawlOnline/Online/Matchmaking.h
+  include/BrawlOnline/Online/CupLines.h
   include/BrawlOnline/Online/OnlineClient.h
   include/BrawlOnline/Online/OnlineSession.h
   include/BrawlOnline/Online/PortCheck.h
