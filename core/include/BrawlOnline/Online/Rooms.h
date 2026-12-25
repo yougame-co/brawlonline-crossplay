@@ -27,8 +27,19 @@
 #include "Common/CommonTypes.h"
 #include "BrawlOnline/Online/RoomMessages.h"
 
+#ifdef BO_SHARED_POOL
+namespace OmcKit::PPOM { struct SharedTarget; }
+#endif
+
 namespace Online::Rooms
 {
+#ifdef BO_SHARED_POOL
+// The same UI poll that follows matchmaking follows a room until HELLO.
+void AllowSharedRooms(bool enabled);
+OmcKit::PPOM::SharedTarget SharedRoomSearch(u64 take);
+bool SharedRoomPlaying();
+void BackSharedRoom();
+#endif
 // LOCAL.room / RoomStatus.phase (ppom.h RoomPhase).
 enum class Phase : u8
 {

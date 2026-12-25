@@ -43,6 +43,7 @@
 #include "BrawlOnline/Online/Ipv6.h"
 #include "BrawlOnline/Online/MatchRules.h"
 #include "BrawlOnline/Online/OnlineClient.h"
+#include "SharedPool.h"
 #include "BrawlOnline/Online/Ranked.h"
 #include "BrawlOnline/Online/RecentCodes.h"
 #include "BrawlOnline/Online/Rooms.h"
@@ -204,6 +205,11 @@ constexpr u32 L_LOCK_ASL_HIGH = 0x1A0;
 // (still v15) 1: L_ASPECT is Options > Screen > Standard's picture, so a match is drawn as Brawl's
 // own 4:3 looks (ppom.h Local.standard).
 constexpr u32 L_STANDARD = 0x1A1;
+// (still v15) what cross-play is on (ppom.h Local.crossPlay, match_camera.h).
+constexpr u32 L_CROSS_PLAY = 0x1A2;
+// (still v15) 1 = a tournament code is ready for the next code box (ppom.h Local.codeReady).
+constexpr u32 L_CODE_READY = 0x1A3;
+constexpr u8 CROSS_PLAY_MATCH = 1 << 0, CROSS_PLAY_SET = 1 << 1;
 using CssPick = std::array<u8, 4>;  // present, CSS id, costume (including alt), slot colour
 constexpr u32 PX_V9 = static_cast<u32>(Gprb::Session::PORT_EXTRA_V9_SIZE);
 constexpr u32 PX_MORE = static_cast<u32>(Gprb::Session::PORT_EXTRA_SIZE) - PX_V9;
@@ -421,9 +427,10 @@ constexpr u8 STATUS_OK = 0;
 constexpr u8 STATUS_UNSUPPORTED = 0xFF;
 
 constexpr int CODE_LEN = 9, NAME_LEN = 16, ERROR_LEN = 120;
+constexpr int CUP_CODE_LEN = 13;  // a tournament match code: 6 to 12 letters + NUL
 
-// FindOpponent request payload: mode, lockedChar, costume, team, code u16[9]
-constexpr u32 FO_CODE = 4;
+// FindOpponent request payload: mode, lockedChar, costume, team, code u16[9], cupCode u16[13]
+constexpr u32 FO_CODE = 4, FO_CUP_CODE = 0x16;
 // MatchState response payload
 constexpr u32 MS_PEER_NAME = 4, MS_PEER_CODE = 0x24, MS_ERROR = 0x38;
 // OnlineStatus response payload (OS_LAST_TAG: still v5, after v5's fields; a plugin without it
@@ -438,10 +445,10 @@ constexpr u32 PV_STOCKS = 0x39;
 // Classic Controller); every machine's match setup then gives their port that controller.
 constexpr u32 PV_CONTROLLER = 0x3B;
 constexpr u8 PV_WII = 0x01;
-// CodeSuggestionRequest payload: mode, scroll, inputLen, pad, index u32, input u16[9]
+// CodeSuggestionRequest payload: mode, scroll, inputLen, cupOnly, index u32, input u16[9]
 constexpr u32 CSQ_INDEX = 4, CSQ_INPUT = 8;
-// CodeSuggestion response payload: found, len, pad[2], index u32, code u16[9]
-constexpr u32 CS_INDEX = 4, CS_CODE = 8;
+// CodeSuggestion response payload: found, len, pad[2], index u32, code u16[9], cupCode u16[13]
+constexpr u32 CS_INDEX = 4, CS_CODE = 8, CS_CUP_CODE = 0x1A;
 // RankInfo response payload: state, hasChange, rank (the badge), pad, rating f32, setsPlayed u32, change f32
 constexpr u32 RK_RATING = 4, RK_SETS = 8, RK_CHANGE = 12;
 // GameStep response payload: active, type, myTurn, count, toSss, mayLock, nKinds, seconds,
@@ -662,10 +669,10 @@ void WriteU16Text(std::vector<u8>& buf, u32 off, const std::string& s, size_t ma
 
 // A typed connect code: ASCII, full-width forms (what Brawl's keypad produces) or Slippi's
 // full-width number sign, all to upper-case ASCII.
-std::string ReadCode(const Core::CPUThreadGuard& guard, u32 addr)
+std::string ReadCode(const Core::CPUThreadGuard& guard, u32 addr, int length = CODE_LEN)
 {
   std::string code;
-  for (int i = 0; i < CODE_LEN; ++i)
+  for (int i = 0; i < length; ++i)
   {
     u16 c = R16(guard, addr + 2 * i);
     if (c == 0)
@@ -947,11 +954,14 @@ Response MatchStateResponse(const Client::MatchState& ms, bool just_started)
     }
   }
   r.payload[2] = SessionPhase(ms);
-  r.payload[3] = 0;
+  r.payload[3] = ms.cup_played ? 2 :
+                 state == Matchmaking::State::Matchmaking && !ms.match && ms.other_version;
   WriteU16Text(r.payload, MS_PEER_NAME, peer_name, NAME_LEN);
   WriteU16Text(r.payload, MS_PEER_CODE, peer_code, CODE_LEN);
   if (state == Matchmaking::State::ErrorEncountered)
     WriteU16Text(r.payload, MS_ERROR, error, ERROR_LEN);
+  else if (!ms.cup_line.empty())
+    WriteU16Text(r.payload, MS_ERROR, ms.cup_line, ERROR_LEN);
   r.summary = fmt::format("GET_MATCH_STATE mmState={} ({}) peer='{}' '{}'{}", u8(state),
                           Matchmaking::StateName(state), peer_name, peer_code,
                           state == Matchmaking::State::ErrorEncountered ?
@@ -968,6 +978,12 @@ Response OnlineStatusResponse()
   const UserInfo info = user.GetUserInfo();
   const AppState state = user.GetAppState();
   r.payload[0] = static_cast<u8>(state);
+#ifdef BO_SHARED_POOL
+  // Status 3 opens public singles and the cup keypad. Tournament matches don't use the BO server,
+  // so a game started from the YouGame app keeps their keypad when an update is required.
+  if (state == AppState::UpdateRequired && OmcKit::PPOM::AppOnly(false))
+    r.payload[0] = 3;
+#endif
   if (state != AppState::LoggedOut)
   {
     WriteU16Text(r.payload, OS_NAME, info.display_name, NAME_LEN);
@@ -992,9 +1008,12 @@ Response FindOpponent(const Core::CPUThreadGuard& guard, u32 payload, std::strin
   const u8 locked_char = R8(guard, payload + 1);
   const u8 costume = R8(guard, payload + 2);
   const u8 team = R8(guard, payload + 3);
-  const std::string code = ReadCode(guard, payload + FO_CODE);
-  *request = fmt::format("FIND_OPPONENT mode={} code='{}' char={:#x} costume={} team={}", mode,
-                         code, locked_char, costume, team);
+  std::string code = ReadCode(guard, payload + FO_CODE);
+  // A tournament match code comes in its own field and is never logged.
+  if (mode == u8(Matchmaking::Mode::Direct) && code.empty())
+    code = ReadCode(guard, payload + FO_CUP_CODE, CUP_CODE_LEN);
+  *request = fmt::format("FIND_OPPONENT mode={} char={:#x} costume={} team={}", mode,
+                         locked_char, costume, team);
 
   Client::SearchOptions options;
   options.settings.mode = static_cast<Matchmaking::Mode>(mode);
@@ -1027,7 +1046,7 @@ Response FindOpponent(const Core::CPUThreadGuard& guard, u32 payload, std::strin
 
   // Slippi logs the code to direct-codes.json / teams-codes.json when the search starts
   // (EXI_DeviceSlippi.cpp startFindMatch), before anything can fail.
-  if (!code.empty() &&
+  if (!code.empty() && !OmcKit::PPOM::CupEntry(options.settings.mode, code) &&
       (mode == u8(Matchmaking::Mode::Direct) || mode == u8(Matchmaking::Mode::Teams)))
   {
     RecentCodes::Add(mode == u8(Matchmaking::Mode::Teams) ? RecentCodes::Kind::Teams :
@@ -1103,11 +1122,18 @@ u8 RandomShown(const Gprb::Session::LockIn& l)
 // GP_FETCH_STEP): the step, whose turn it is, the selectable stages and the line to show.
 Response GameStepResponse()
 {
-  const GameSetup::View v = GameSetup::Current();
+  OmcKit::PPOM::BeginSteps(s_port_names);
+  GameSetup::View v = GameSetup::Current();
+  if (v.active && v.game > 1 && !v.text.empty() && OmcKit::PPOM::Ranked())
+  {
+    const auto lobby = OmcKit::PPOM::Lobby();
+    const auto me = lobby.local_port;
+    v.text = fmt::format("{}-{}  {}", lobby.session_wins[me], lobby.session_wins[1 - me], v.text);
+  }
   // The game shows the opponent's name (game 1's character step) or goes to the stage select on a
   // stage step: from here leaving a ranked set counts (the user's, 2026-10-19: no free dodge once
   // the name is shown).
-  if (v.active && (v.to_sss || v.type == GameSetup::StepType::Char))
+  if (v.active && (v.to_sss || v.type == GameSetup::StepType::Char) && !OmcKit::PPOM::Ranked())
     Ranked::OnStageSelect();
   Response r;
   r.cmd = CMD_GP_FETCH_STEP;
@@ -1133,11 +1159,11 @@ Response GameStepResponse()
   int previewed = 0;
   if (v.active)
   {
-    const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
+    const Gprb::Session::Lobby lobby = OmcKit::PPOM::Lobby();
     std::vector<std::pair<int, Gprb::Session::LockIn>> players;
     for (int port = 0; port < Gprb::Session::MAX_LOBBY_PLAYERS; ++port)
     {
-      const auto lock = Gprb::Session::GetPlayerLock(port);
+      const auto lock = OmcKit::PPOM::PlayerLock(port, true);
       if (lock && lock->char_kind != 0xFF)
         players.emplace_back(port, *lock);
     }
@@ -1192,16 +1218,33 @@ Response CodeSuggestion(const Core::CPUThreadGuard& guard, u32 payload, std::str
   std::string input = ReadCode(guard, payload + CSQ_INPUT);
   if (input.size() > input_len)
     input.resize(input_len);
+  *request = fmt::format("FETCH_CODE_SUGGESTION mode={} scroll={} index={}", mode, scroll, index);
+  Response r;
+  r.cmd = CMD_FETCH_CODE_SUGGESTION;
+#ifdef BO_SHARED_POOL
+  if (mode == u8(Matchmaking::Mode::Direct) && input.empty() && (scroll == 3 || scroll == 4))
+  {
+    const char* app = std::getenv("YOUGAME_STDIO");
+    r.payload[2] = app && std::string_view(app) == "1";
+    const auto code = OmcKit::Cup::TakeAppCode();
+    // The app repeats its code with every hello, also after that match was played.
+    if (!code.empty() && !Client::CupCodeOver(code))
+    {
+      r.payload[0] = 2;  // prefill, never a recent code
+      r.payload[1] = static_cast<u8>(code.size());
+      WriteU16Text(r.payload, CS_CUP_CODE, code, CUP_CODE_LEN);
+      r.summary = "match code supplied by app";
+      return r;
+    }
+  }
+#endif
+  if (scroll == 4 || R8(guard, payload + 3) == 1)
+    return r;  // the app-only keypad has no BO account history
   const auto kind = mode == MODE_TEAMS ? RecentCodes::Kind::Teams : RecentCodes::Kind::Direct;
   const RecentCodes::Scroll dir =
       scroll <= 3 ? static_cast<RecentCodes::Scroll>(scroll) : RecentCodes::Scroll::None;
   const auto s =
       RecentCodes::Suggest(kind, Client::GetUser().GetUserInfo().uid, input, index, dir);
-  *request = fmt::format("FETCH_CODE_SUGGESTION mode={} scroll={} input='{}' index={}", mode,
-                         scroll, input, index);
-
-  Response r;
-  r.cmd = CMD_FETCH_CODE_SUGGESTION;
   const std::string& text = s.found ? s.code : input;
   r.payload[0] = s.found ? 1 : 0;
   r.payload[1] = static_cast<u8>(std::min<size_t>(text.size(), CODE_LEN - 1));
@@ -1211,7 +1254,7 @@ Response CodeSuggestion(const Core::CPUThreadGuard& guard, u32 payload, std::str
   r.payload[CS_INDEX + 2] = static_cast<u8>(new_index >> 8);
   r.payload[CS_INDEX + 3] = static_cast<u8>(new_index);
   WriteU16Text(r.payload, CS_CODE, text, CODE_LEN);
-  r.summary = s.found ? fmt::format("suggestion '{}' index={}", s.code, s.index) :
+  r.summary = s.found ? fmt::format("suggestion index={}", s.index) :
                         fmt::format("no suggestion index={}", index);
   return r;
 }
@@ -1247,7 +1290,9 @@ Response RoomResponse(const Core::CPUThreadGuard& guard, u32 payload, u16 versio
   case 2:
     r.op = Rooms::Op::Join;
     // Not a room code: Rooms answers "Room not found." (what mm would say) without asking it.
-    r.code = Rooms::NormalizeRoomCode(typed).value_or(typed.empty() ? "" : "?");
+    r.code = OmcKit::PPOM::SharedRoomCode(typed);
+    if (r.code.empty())
+      r.code = Rooms::NormalizeRoomCode(typed).value_or(typed.empty() ? "" : "?");
     break;
   case 3:
     r.op = Rooms::Op::Leave;
@@ -1391,8 +1436,10 @@ Response RoomResponse(const Core::CPUThreadGuard& guard, u32 payload, u16 versio
   }
   if (ok)
     Rooms::Submit(r);
+  // Keep private codes on the room screen only when the shared pool is built in.
   *request = fmt::format("ROOM {} {} {}{}{}", ok ? Rooms::OpName(r.op) : "invalid", arg, arg2,
-                         r.code.empty() ? "" : " " + r.code, ok ? "" : " (refused)");
+                         OmcKit::PPOM::BuiltIn || r.code.empty() ? "" : " " + r.code,
+                         ok ? "" : " (refused)");
   const Rooms::Snapshot snap = Rooms::GetSnapshot();
   Response resp;
   resp.cmd = CMD_ROOM;
@@ -1403,7 +1450,8 @@ Response RoomResponse(const Core::CPUThreadGuard& guard, u32 payload, u16 versio
   PutU32(resp.payload, RS_SERIAL, snap.serial);
   WriteU16Text(resp.payload, RS_TEXT, snap.text, RS_TEXT_LEN);
   resp.summary = fmt::format("ROOM phase={} serial={} {}'{}'", static_cast<u8>(snap.phase),
-                             snap.serial, snap.error ? "error " : "", snap.text);
+                             snap.serial, snap.error ? "error " : "",
+                             OmcKit::PPOM::BuiltIn && snap.phase == Rooms::Phase::Joining ? "joining" : snap.text);
   return resp;
 }
 
@@ -1485,6 +1533,8 @@ bool PeerGone(const Client::MatchState& ms)
 // first end of a set and ignores the rest.
 void TellRankedPeerGone(const Gprb::Session::Lobby& lobby)
 {
+  if (OmcKit::PPOM::Ranked())
+    return;
   if (lobby.quality_aborted)
     Ranked::OnQualityAbort(lobby.quality_cause, lobby.early);
   else if (!GameSetup::LostLinkEndsPingCheck())
@@ -1546,22 +1596,38 @@ void Service(const Core::CPUThreadGuard& guard, u32 mailbox, u16 version)
     {
     case CMD_GET_ONLINE_STATUS:
       response = OnlineStatusResponse();
+#ifdef BO_SHARED_POOL
+      if (response->payload[0] == 3 && R8(guard, payload) == 1)
+        OSD::AddMessage("Update Brawl Online to use this.", 3500);
+#endif
       break;
     case CMD_FIND_OPPONENT:
       response = FindOpponent(guard, payload, &request);
       break;
     case CMD_GET_MATCH_STATE:
     {
+#ifdef BO_SHARED_POOL
+      Client::PollCupReturn();
+#endif
       Client::MatchState ms = Client::GetMatchState();
+      if (!ms.cup_line.empty())
+      {
+        response = MatchStateResponse(ms, false);
+        if (ms.state == Matchmaking::State::Idle)
+          Client::Cleanup();
+        break;
+      }
       // A 2v2 session that ended (docs/design/2v2.md): the connection closes and the game reads
       // IDLE with the group's end in the error text (the line to show) and in `percent` (1: it
       // searches again by itself, 2: back to the party's CSS).
       if (s_search_mode == MODE_TWOS && ms.handoff == "started")
       {
-        std::optional<Gprb::Session::TwosEnd> end = Gprb::Session::TakeTwosEnd();
+        auto end = OmcKit::PPOM::TakeTwosEnd();
         const auto d = ms.session.detail.find("disconnected");
         if (!end && d != ms.session.detail.end() && d->second.is<bool>() && d->second.get<bool>())
           end = Gprb::Session::TwosEnd{Gprb::Session::TwosEndKind::Search, "The other players left", 0};
+        if (end && ms.paired_twos)
+          end->kind = Gprb::Session::TwosEndKind::Idle;
         if (end)
         {
           NOTICE_LOG_FMT(NETPLAY, "GameBridge: the 2v2 group ended: {} ({})", end->text,
@@ -1621,7 +1687,8 @@ void Service(const Core::CPUThreadGuard& guard, u32 mailbox, u16 version)
             }
           }
           s_ranked_requeue = std::move(rq);
-          Ranked::OnPingDeclined();
+          if (!OmcKit::PPOM::Ranked())
+            Ranked::OnPingDeclined();
           Chat::AddNotice(*line);
           Client::Cleanup();
           Response r = MatchStateResponse(Client::GetMatchState(), false);
@@ -1636,7 +1703,7 @@ void Service(const Core::CPUThreadGuard& guard, u32 mailbox, u16 version)
       // A ranked set ends after the game that decides it, once the game is back on the character
       // select: the connection closes and the CSS reads as idle (Slippi's ranked set end). The
       // rating change is fetched meanwhile (GET_RANK).
-      if (ms.handoff == "started" && Ranked::IsSetOver())
+      if (ms.handoff == "started" && (OmcKit::PPOM::RankedOver() || Ranked::IsSetOver()))
       {
         NOTICE_LOG_FMT(NETPLAY, "GameBridge: the ranked set is over; closing the connection");
         Client::Cleanup();
@@ -1690,7 +1757,8 @@ void Service(const Core::CPUThreadGuard& guard, u32 mailbox, u16 version)
       {
         NOTICE_LOG_FMT(NETPLAY, "GameBridge: the opponent stopped answering the game setup; "
                                 "cleaning up");
-        Ranked::OnPeerGone(Gprb::Session::GetLobby().early);
+        if (!OmcKit::PPOM::Ranked())
+          Ranked::OnPeerGone(Gprb::Session::GetLobby().early);
         Client::Cleanup();
       }
       break;
@@ -1998,7 +2066,7 @@ void PutTwosLobby(std::vector<u8>& session, const Gprb::Session::Lobby& lobby)
     session[p + SP_ROOM_CHAR] = 0xFF;
     session[p + SP_ROOM_COSTUME] = 0;
     session[p + SP_ROOM_STOCKS] = 0;
-    const auto lock = Gprb::Session::GetPlayerLock(i);
+    const auto lock = OmcKit::PPOM::TwosLock(lobby, i);
     if (!lock)
       continue;   // not in the session, or gone
     u8 bits = SLOT_OPEN | SLOT_TAKEN;
@@ -2241,6 +2309,18 @@ void PutAspect(std::vector<u8>& local)
   PutU32(local, L_ASPECT, std::bit_cast<u32>(aspect));
   if (local.size() >= L_STANDARD + 1)
     local[L_STANDARD] = s_told_standard ? 1 : 0;
+  if (local.size() >= L_CROSS_PLAY + 1)
+  {
+    local[L_CROSS_PLAY] = static_cast<u8>((OmcKit::InMatch() ? CROSS_PLAY_MATCH : 0) |
+                                          (OmcKit::Cup::Running() ? CROSS_PLAY_SET : 0));
+  }
+#ifdef BO_SHARED_POOL
+  if (local.size() >= L_CODE_READY + 1)
+  {
+    const std::string code = OmcKit::Cup::NextCode();
+    local[L_CODE_READY] = !code.empty() && !Client::CupCodeOver(code) ? 1 : 0;
+  }
+#endif
 }
 
 // v11: the launcher's potato mode ([Online] PotatoMode), in the LOCAL writes of the games this
@@ -2894,6 +2974,14 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
   }
   // Rooms (v5): the game's screen in, the room out (LOCAL and SESSION's spare bytes).
   const bool v5 = loc.version >= 5;
+  const u8 screen = v5 ? R8(guard, loc.local + L_SCREEN) : 0;
+  if (screen == static_cast<u8>(Rooms::Screen::Room) && Rooms::SharedRoomPlaying())
+  {
+    const u32 pads = R32(guard, Gprb::Addr::PAD_SYSTEM_PTR);
+    if (pads == Gprb::Addr::PAD_STATUS - 0x40 &&
+        OmcKit::PPOM::RoomBackPressed([&](u32 address) { return R32(guard, address); }, pads))
+      Rooms::BackSharedRoom();
+  }
   const Rooms::Snapshot room = Rooms::GetSnapshot();
   const bool in_room = room.phase == Rooms::Phase::In && room.view.has_value();
   const Rooms::Player* me = nullptr;
@@ -2902,7 +2990,7 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
   if (me)
     s_room_team = me->team;
   if (v5)
-    Rooms::SetScreen(R8(guard, loc.local + L_SCREEN));
+    Rooms::SetScreen(screen);
 
   // The lock-in the game wrote (only the character select writes it).
   const u32 lock = loc.local + L_LOCK;
@@ -2958,7 +3046,7 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
     // (On RANDOM the others are not shown the character drawn, so nor its skin.)
     Rooms::SetLocalLock(l.ready, l.game, l.char_kind, RandomShown(l), l.port_values[PV_STOCKS], hp,
                         l.css == Gprb::PeerData::CSS_RANDOM ? std::string() : l.skin);
-    if (room.game_active)
+    if (room.game_active && (!Rooms::SharedRoomPlaying() || (room.view && room.view->mode != Rooms::Mode::OneVsOne)))
     {
       // A room's game is a session of its own: the room's game N (SESSION `game`) is the
       // session's game 1, and the player's colour is the room's.
@@ -2993,7 +3081,7 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
     }
   }
 
-  Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
+  Gprb::Session::Lobby lobby = OmcKit::PPOM::Lobby();
   // Tests (PPR_TEST_LATE_PEER_GONE=1): the opponent's leave is seen here a frame late, as when it
   // arrives between this read and the frame's Service (bug report #983).
   static const bool s_test_late_gone = std::getenv("PPR_TEST_LATE_PEER_GONE") != nullptr;
@@ -3161,8 +3249,10 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
     PutSkinMap(guard, loc);
   if (local.size() >= L_READY_PORTS + 1)
   {
-    local[L_READY_SECONDS] = lobby.twos ? lobby.ready_seconds : 0;
-    local[L_READY_PORTS] = lobby.twos ? lobby.ready_ports : 0;
+    // (Brawl Online's own matches of two leave both at 0)
+    const bool timed = lobby.twos || lobby.num_players == 2;
+    local[L_READY_SECONDS] = timed ? lobby.ready_seconds : 0;
+    local[L_READY_PORTS] = timed ? lobby.ready_ports : 0;
   }
   // 2: the set's last desync allowed (Gprb::Session::SetDesyncLimit): the game shows "Game
   // cancelled" instead of DESYNC DETECTED (an older plugin shows DESYNC DETECTED).
@@ -3235,6 +3325,10 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
     // the host's setup but never heard another player (its connect to them failed) went into the
     // match with its session still connecting, and played it alone, unsynced, when the session gave
     // up (prod 2026-12-07, room WZBV: one player stayed in the match after the others left).
+    // The kit's tagged ring uses whole-machine snapshots. Prepare storage
+    // as PPOM starts loading, without starting the ring or saving this frame.
+    if (lobby.setup_ready && lobby.connected && OmcKit::GameSession::Owned())
+      BrawlOnline::PrepareSnapshotMemory(true);
     session[S_STATE] = lobby.setup_ready && lobby.connected ? 2 : 1;
     session[S_MODE] = lobby.pair_room ? MODE_PAIR : s_search_mode;
     session[S_GAME] = static_cast<u8>(lobby.game);
@@ -3296,7 +3390,7 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
   // A 2v2 session outside its matches (Sarah's board, 2026-11-03): the four players' panels on the
   // CSS, as a room's (SESSION's room fields by in-game port), and their next game's teams, read
   // only. RF_TWOS without RF_IN: no room of the game's takes it for its own.
-  if (v5 && lobby.active && lobby.twos)
+  if (v5 && lobby.active && lobby.twos && (!OmcKit::PPOM::BuiltIn || !in_room || party_session))
     PutTwosLobby(session, lobby);
   if (loc.version >= 6 && in_room && !party_session)
   {

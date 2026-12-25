@@ -3,6 +3,8 @@
 
 #include "BrawlOnline/Online/OnlineClient.h"
 
+#include "BrawlOnline/Online/CupLines.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -22,6 +24,8 @@
 #include "BrawlOnline/Config/OnlineSettings.h"
 #include "BrawlOnline/Engine.h"
 #include "Core/Core.h"
+#include "SharedPool.h"
+#include "BrawlOnline/Online/GameSetup.h"
 #include "BrawlOnline/Online/OnlineSession.h"
 #include "BrawlOnline/Online/Ranked.h"
 #include "BrawlOnline/Online/Rooms.h"
@@ -37,6 +41,14 @@ std::unique_ptr<User> s_user;
 std::atomic<User*> s_user_now{nullptr};  // s_user, for GetUser() without s_mutex
 std::unique_ptr<Matchmaking> s_matchmaking;
 SearchOptions s_last_search;
+OmcKit::PPOM::SharedTarget s_shared;
+#ifdef BO_SHARED_POOL
+std::atomic<bool> s_allow_shared{false};
+std::chrono::steady_clock::time_point s_cup_return_until{};
+std::string s_cup_code;     // the last tournament code entered, never logged
+bool s_cup_over = false;    // ... and its match is played or decided
+int s_cup_slot = -1;        // this player's slot in it, once connected
+#endif
 bool s_searched = false;
 // s_last_search's mode while s_searched, else -1 (SearchMode, without s_mutex).
 std::atomic<int> s_search_mode{-1};
@@ -65,6 +77,8 @@ using Clock = std::chrono::steady_clock;
 // ended with.
 std::unique_ptr<Matchmaking> s_pair;
 std::string s_pair_party;
+OmcKit::PPOM::PairRace s_pair_race;
+bool s_claimed_pair = false;
 Clock::time_point s_pair_retry_at{};
 std::optional<Clock::time_point> s_pair_search_gone_at;
 std::string s_pair_error;
@@ -111,6 +125,13 @@ void EndPairLocked(std::string_view why)
   NOTICE_LOG_FMT(NETPLAY, "Online: the pair room of party {} ends ({})", s_pair_party, why);
   std::unique_ptr<Matchmaking> old = std::move(s_pair);
   s_pair_party.clear();
+  if (s_pair_race.Started())
+  {
+    Gprb::Session::SetLocalExtra({});
+    s_pair_race = {};
+    if (!s_claimed_pair)
+      s_shared = {};
+  }
   {
     std::lock_guard gate(s_session_gate);
     ++s_pair_generation;
@@ -192,7 +213,19 @@ void OnConnected(u64 generation, const Match& found, P2PLink& link, bool hand_of
   // A 2v2 party's pair room ends with its search's match (GameBridge ends it too once it sees the
   // match found, a frame later at most), and its session must be over before this one starts.
   {
-    std::lock_guard lk(s_mutex);
+    std::unique_lock lk(s_mutex);
+    if constexpr (OmcKit::PPOM::BuiltIn)
+    {
+      while (s_pair_race.Hold(Clock::now()) && generation == s_cancel_on_stop)
+      {
+        lk.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        lk.lock();
+      }
+      std::lock_guard gate(s_session_gate);
+      if (generation != s_generation)
+        return;
+    }
     EndPairLocked("the 2v2 match connected");
   }
   for (const auto until = Clock::now() + PAIR_STOP_WAIT; Clock::now() < until;)
@@ -292,17 +325,34 @@ std::optional<std::string> FindMatch(const SearchOptions& options)
       });
     });
   }
-  // Outside s_mutex, as Ranked's other hooks.
-  Ranked::OnSearch();
+  const bool cup = OmcKit::PPOM::CupEntry(options.settings.mode, options.settings.connect_code);
+  if (cup)
+  {
+#ifdef BO_SHARED_POOL
+    if (!options.cancel_on_stop || !s_allow_shared)
+      return std::string("Cross-play is off in this copy's settings.");
+    if (OmcKit::Cup::Normalize(options.settings.connect_code).empty())
+      return std::string("That match code isn't right. Check it and try again.");
+#else
+    return std::string("Update your game to play tournament matches.");
+#endif
+  }
+  else
+    Ranked::OnSearch();  // Outside s_mutex, as Ranked's other hooks.
+  const bool solo = OmcKit::PPOM::BuiltIn && options.cancel_on_stop &&
+      options.settings.mode == Matchmaking::Mode::Twos &&
+      OmcKit::PPOM::SoloTwos(Rooms::GetSnapshot().view, options.settings.connect_code);
   std::lock_guard lk(s_mutex);
   User& user = GetUserLocked();
-  if (s_matchmaking && s_matchmaking->IsSearching())
+  if ((s_matchmaking && s_matchmaking->IsSearching()) || (!s_matchmaking && s_cancel_on_stop))
     return std::string("a search is already running (mm_cancel first)");
-  if (s_matchmaking && s_matchmaking->GetState() == Matchmaking::State::ConnectionSuccess)
+  if (OmcKit::GameSession::Owned() ||
+      (s_matchmaking && s_matchmaking->GetState() == Matchmaking::State::ConnectionSuccess))
     return std::string("already connected to an opponent (mm_cancel first)");
 
   // A new search has no pair room yet, nor the last one's error.
   EndPairLocked("a new search");
+  s_claimed_pair = false;
   s_pair_error.clear();
   s_pair_retry_at = {};
   // Every search gets a fresh matchmaking (Slippi reuses its object until a cleanup replaces it).
@@ -319,6 +369,25 @@ std::optional<std::string> FindMatch(const SearchOptions& options)
     auto old = std::move(s_matchmaking);
     s_cleanup_threads.emplace_back([old = std::move(old)]() mutable { old.reset(); });
   }
+#ifdef BO_SHARED_POOL
+  if (cup)
+  {
+    // This branch never constructs a BO matchmaker. The one retained copy
+    // is the private target needed for a fresh generation after a link drop.
+    s_shared = OmcKit::PPOM::CupTarget(generation, options.settings.connect_code);
+    OmcKit::Cup::Begin(generation);
+    s_cup_return_until = {};
+    s_cup_code = OmcKit::Cup::Normalize(options.settings.connect_code);
+    s_cup_over = false;
+    s_cup_slot = -1;
+    SetHandoff("");
+    s_last_search = {};
+    s_last_search.settings.mode = Matchmaking::Mode::Direct;
+    s_searched = true;
+    s_search_mode = static_cast<int>(Matchmaking::Mode::Direct);
+    return std::nullopt;
+  }
+#endif
   SearchOptions room;
   room.room_host_port = options.room_host_port;
   room.room_teams = options.room_teams;
@@ -331,6 +400,15 @@ std::optional<std::string> FindMatch(const SearchOptions& options)
       });
   SetHandoff("");
   s_last_search = options;
+  if constexpr (OmcKit::PPOM::BuiltIn)
+  {
+    const auto& settings = options.settings;
+    if (settings.mode == Matchmaking::Mode::Direct)
+      s_shared = OmcKit::PPOM::DirectTarget(s_cancel_on_stop,
+          Rooms::NormalizeConnectCode(settings.connect_code).value_or(""), user.GetUserInfo().connect_code);
+    else
+      s_shared = OmcKit::PPOM::Target(s_cancel_on_stop, settings.mode, settings.connect_code, solo);
+  }
   s_searched = true;
   s_search_mode = static_cast<int>(options.settings.mode);
   NOTICE_LOG_FMT(NETPLAY, "Online: searching ({}) for '{}'",
@@ -345,14 +423,22 @@ namespace
 void CleanupImpl(bool keep_pair_error)
 {
   std::unique_ptr<Matchmaking> old;
+  bool shared;
   {
     std::lock_guard lk(s_mutex);
     EndPairLocked("the search's cleanup");
+    s_claimed_pair = false;
     if (!keep_pair_error)
       s_pair_error.clear();
     old = std::move(s_matchmaking);
     s_searched = false;
     s_search_mode = -1;
+    shared = OmcKit::GameSession::Owned();
+#ifdef BO_SHARED_POOL
+    shared |= s_shared.cup;
+#endif
+    s_shared = {};
+    OmcKit::GameSession::Release();
     s_cancel_on_stop = 0;
   }
   const std::optional<Match> found = old ? old->GetMatch() : std::nullopt;
@@ -363,7 +449,10 @@ void CleanupImpl(bool keep_pair_error)
     ++s_generation;
     // Leaving a ranked set before it is over abandons it, and leaving one before its stage select
     // (also one found but not handed off yet) does not count; both are reported to the server.
-    Ranked::OnCleanup(found ? &*found : nullptr);
+    if (shared)
+      GameSetup::End();  // no BO set id or rating for a shared handoff
+    else
+      Ranked::OnCleanup(found ? &*found : nullptr);
   }
   SetHandoff("");
   // Slippi: doConnectionCleanup runs on its own thread so the game is not blocked while ENet
@@ -391,7 +480,7 @@ namespace
 // s_mutex).
 bool CheckPairLocked(bool pair_room, const std::string& party)
 {
-  if (!s_pair)
+  if (!s_pair || s_pair_race.Hold(Clock::now()))
     return false;
   const Matchmaking* mm = s_matchmaking.get();
   const Matchmaking::State state = mm ? mm->GetState() : Matchmaking::State::Idle;
@@ -554,15 +643,36 @@ bool PairRoomSession()
   return s_pair_session.load();
 }
 
+// Under s_mutex, for a search in ErrorEncountered. The BO matchmaker was never reached, or was lost
+// while queued: not a refusal (those answer a ticket) and not a failed connection to a player (that
+// counts an attempt). The state is set just before its source: `unknown` is the answer until then.
+static bool SearchServerLost(bool unknown = true)
+{
+  const Matchmaking* mm = s_matchmaking.get();
+  if (!mm || mm->GetState() != Matchmaking::State::ErrorEncountered)
+    return false;
+  const auto source = mm->GetErrorSource();
+  if (source == Matchmaking::ErrorSource::None)
+    return unknown || mm->GetTicketCount() == 0;
+  return (source == Matchmaking::ErrorSource::Client && mm->GetTicketCount() == 0) ||
+         (source == Matchmaking::ErrorSource::Connection && mm->GetConnectAttempts() == 0);
+}
+
 void CancelGameSearch()
 {
+  if (OmcKit::GameSession::Owned())
+    return Cleanup();
   {
     std::lock_guard lk(s_mutex);
     // Under the gate: a match connecting meanwhile either has been handed off (no longer searching)
     // or is not handed off at all (the generation moves on in Cleanup()).
     std::lock_guard gate(s_session_gate);
-    if (!s_cancel_on_stop || s_cancel_on_stop != s_generation || !s_matchmaking ||
-        !s_matchmaking->IsSearching())
+    bool searching = s_matchmaking && (s_matchmaking->IsSearching() ||
+                                        (OmcKit::PPOM::BuiltIn && SearchServerLost()));
+#ifdef BO_SHARED_POOL
+    searching |= s_shared.cup;
+#endif
+    if (!s_cancel_on_stop || s_cancel_on_stop != s_generation || !searching)
     {
       return;
     }
@@ -575,6 +685,7 @@ void CancelGameSearch()
 
 void Shutdown()
 {
+  OmcKit::GameSession::Release();
   // The online connection first: its thread reads the user.
   Rooms::Shutdown();
   Ranked::Shutdown();
@@ -676,6 +787,183 @@ std::optional<Matchmaking::Mode> SearchMode()
   return static_cast<Matchmaking::Mode>(mode);
 }
 
+#ifdef BO_SHARED_POOL
+void AllowShared(bool on)
+{
+  if (s_allow_shared.exchange(on) && !on)
+  {
+    std::lock_guard lk(s_mutex);
+    if (s_pair_race.Started())
+    {
+      s_pair_race.Decline("disabled");
+      Gprb::Session::SetLocalExtra({{"pair", picojson::value(s_pair_race.Wire())}});
+      s_shared = {};
+    }
+  }
+  Rooms::AllowSharedRooms(on);
+}
+
+// Under s_mutex. A library without private tickets must not keep a BO
+// connection error pending, even for the first UI tick.
+static bool FollowingSearch()
+{
+  return s_allow_shared && s_cancel_on_stop && s_shared.generation == s_cancel_on_stop &&
+         (s_shared.mode != Matchmaking::Mode::Direct || OmcKitFind::GuestDirect());
+}
+
+OmcKit::PPOM::SharedTarget SharedSearch(u64 take)
+{
+  // The rooms thread can call GetUser under its own lock. Never nest
+  // that lock inside the client locks.
+  if (s_allow_shared && ((take & OmcKit::PPOM::RoomGeneration) || (!take && !SearchMode())))
+    return Rooms::SharedRoomSearch(take);
+  const bool twos = SearchMode() == Matchmaking::Mode::Twos;
+  const auto party = twos ? Rooms::GetSnapshot().view : std::nullopt;
+  // Never take the kit driver lock while holding either client lock.
+  std::string key;
+  if (twos && !take && s_pair_session && s_allow_shared)
+  {
+    std::unique_lock lk(s_mutex);
+    if (!s_pair_race.Started() && s_cancel_on_stop && !s_shared.generation)
+    {
+      lk.unlock();
+      key = OmcKitFind::PairKey();
+    }
+  }
+  std::unique_lock lk(s_mutex);
+  std::unique_lock gate(s_session_gate);
+  if (!s_cancel_on_stop || !s_allow_shared)
+    return {};
+  if (s_shared.cup)
+  {
+    const auto cup = OmcKit::Cup::Read();
+    if (cup.failed || cup.terminal || cup.Complete() || cup.generation != s_cancel_on_stop ||
+        (s_cup_return_until != Clock::time_point{} && Clock::now() >= s_cup_return_until))
+      return {};
+    if (!take)
+      return s_shared;
+    if (take != s_cancel_on_stop || !OmcKit::GameSession::Claim(OmcKitMenu::Games::Cup))
+      return {};
+    ++s_generation;
+    s_cancel_on_stop = 0;
+    return s_shared;
+  }
+  if (!s_matchmaking)
+    return {};
+  const auto state = s_matchmaking->GetState();
+  const bool linked = twos && s_pair && s_pair_match && s_pair_session;
+  if (linked)
+  {
+    const auto now = Clock::now();
+    const bool same = party && party->twos && party->code == s_pair_party &&
+                      party->code == s_last_search.settings.connect_code &&
+                      party->slots[0].player && party->slots[1].player &&
+                      (party->you == 1 || party->you == 2) &&
+                      (party->host == party->you) == s_pair_match->is_host;
+    if (!same || (!party->pair_room && !s_pair_race.Hold(now)))
+      return {};
+    if (!s_pair_race.Started())
+    {
+      if (take || s_shared.generation || state != Matchmaking::State::Matchmaking)
+        return {};
+      s_pair_race.Start(s_pair_match->match_id, s_pair_match->is_host, key, now);
+      if (s_pair_race.Disabled())
+        NOTICE_LOG_FMT(NETPLAY, "Online: party native only (no public session key)");
+    }
+    if (!take)
+    {
+      const auto peer = Gprb::Session::GetPeerExtra();
+      const auto it = peer.find("pair");
+      const auto wire = it != peer.end() && it->second.is<std::string>() ?
+                            it->second.get<std::string>() : std::string{};
+      const auto progress = OmcKitFind::PairStatus(s_cancel_on_stop);
+      const char* reason = progress.failed && !s_pair_race.Disabled() ?
+          s_pair_race.Decline("shared queue unavailable") :
+          s_pair_race.Tick(wire, progress.tag, state != Matchmaking::State::Matchmaking, now);
+      if (reason)
+        NOTICE_LOG_FMT(NETPLAY, "Online: party native only ({})", reason);
+      Gprb::Session::SetLocalExtra({{"pair", picojson::value(s_pair_race.Wire())}});
+      s_shared = s_pair_race.TargetFor(s_cancel_on_stop, s_pair_party);
+      if (s_pair_race.Granted(now))
+        OmcKitFind::ConfirmPair(s_cancel_on_stop);
+    }
+    else if (!s_pair_race.Granted(now))
+      return {};
+  }
+  else if (s_shared.mode == Matchmaking::Mode::Twos &&
+           (!twos || s_pair || !OmcKit::PPOM::SoloTwos(party, s_shared.code)))
+    return {};
+  if (!FollowingSearch() || (!linked && state != Matchmaking::State::Initializing &&
+                             state != Matchmaking::State::Matchmaking && !SearchServerLost()))
+    return {};
+  if (take != s_cancel_on_stop)
+    return s_shared;
+  // Taking it: wait for the source, so that a refusal is not taken for a lost server.
+  for (int i = 0; i < 100 && SearchServerLost(true) != SearchServerLost(false); i++)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  if (!linked && s_matchmaking->GetState() == Matchmaking::State::ErrorEncountered && !SearchServerLost(false))
+    return {};
+  using Games = OmcKitMenu::Games;
+  const auto games = s_shared.seats != 2 ? Games::Single :
+                     s_shared.mode == Matchmaking::Mode::Ranked ? Games::BestOfThree :
+                     s_shared.mode == Matchmaking::Mode::Direct ||
+                             s_shared.mode == Matchmaking::Mode::Teams ? Games::Open : Games::Single;
+  if (linked)
+    Gprb::Session::SetLocalLock({});  // training's lock is not game one's pick
+  if (!OmcKit::GameSession::Claim(games))
+    return {};
+  ++s_generation;
+  s_cancel_on_stop = 0;
+  if (linked)
+  {
+    s_claimed_pair = true;
+    gate.unlock();
+    EndPairLocked("the shared 2v2 match connected");
+  }
+  s_cleanup_threads.emplace_back([old = std::move(s_matchmaking)]() mutable { old.reset(); });
+  return s_shared;
+}
+
+// Only the CSS consumes a completed driver snapshot. SyncSession must first
+// see the disconnect so the interrupted game leaves the arena normally.
+void PollCupReturn()
+{
+  std::lock_guard lk(s_mutex);
+  if (!s_shared.cup)
+    return;
+  const auto st = OmcKit::GameSession::Read();
+  if (!st || st->phase == OmcKitMenu::Phase::Searching)
+    return;
+  if (st->phase == OmcKitMenu::Phase::Connected)
+  {
+    s_cup_return_until = {};
+    return;
+  }
+  const auto cup = OmcKit::Cup::Read();
+  if (cup.terminal || cup.failed || cup.Complete())
+    return;
+  std::lock_guard gate(s_session_gate);
+  OmcKit::GameSession::Release();
+  Gprb::Session::SetLocalLock({});
+  if (s_cup_return_until == Clock::time_point{})
+    s_cup_return_until = Clock::now() + std::chrono::seconds(300);
+  s_shared.generation = s_cancel_on_stop = ++s_generation;
+  OmcKit::Cup::Rejoin(s_generation);
+}
+
+const char* CupLeaveQuestion()
+{
+  std::lock_guard lk(s_mutex);
+  return s_shared.cup ? OmcKit::Cup::LeaveQuestion(s_shared.generation) : nullptr;
+}
+
+bool CupCodeOver(const std::string& code)
+{
+  std::lock_guard lk(s_mutex);
+  return s_cup_over && code == s_cup_code;
+}
+#endif
+
 MatchState GetMatchState()
 {
   MatchState ms;
@@ -687,6 +975,75 @@ MatchState GetMatchState()
       ms.error = mm->GetErrorMessage();
       ms.match = mm->GetMatch();
     }
+#ifdef BO_SHARED_POOL
+    if (s_shared.cup)
+    {
+      const auto cup = OmcKit::Cup::Read();
+      const bool expired = s_cup_return_until != Clock::time_point{} &&
+                           Clock::now() >= s_cup_return_until;
+      s_cup_over |= cup.terminal || cup.Complete();
+      // The organizer's decision can differ from the games played here.
+      const std::string played = cup.Complete() && !cup.organizer ?
+                                     CupResultLine(cup.wins, s_cup_slot, cup.text) : cup.text;
+      if (cup.terminal)
+      {
+        s_cancel_on_stop = 0;
+        ms.cup_line = played;
+      }
+      else if (cup.failed || !s_allow_shared || expired)
+      {
+        s_cancel_on_stop = 0;
+        ms.state = Matchmaking::State::ErrorEncountered;
+        ms.error = cup.failed ? cup.text : expired ? OmcKit::Cup::RETURN_OVER :
+                                                    "Cross-play is off in this copy's settings.";
+      }
+      else if (s_cancel_on_stop && cup.id.empty() && cup.text.empty() &&
+               !OmcKitPool::Pending(s_cancel_on_stop))
+      {
+        // Older Find rejects this target without a Notice. Never hand the
+        // keypad input to a different search to get around a refusal.
+        s_cancel_on_stop = 0;
+        ms.state = Matchmaking::State::ErrorEncountered;
+        ms.error = "Update your game to play tournament matches.";
+      }
+      else if (!cup.Complete() && OmcKit::PPOM::MatchState(ms, false, 0, Matchmaking::Mode::Direct) &&
+               ms.match)
+      {
+        const auto me = s_cup_slot = ms.match->is_host ? 0 : 1;
+        ms.cup_line = fmt::format("{}-{}", cup.wins[me], cup.wins[1 - me]);
+      }
+      else
+      {
+        ms = {};
+        ms.state = Matchmaking::State::Matchmaking;
+        ms.cup_line = played.empty() ? "Waiting for your opponent..." : played;
+        ms.cup_played = cup.Complete();
+      }
+      return ms;
+    }
+    if (s_pair_race.Hold(Clock::now()))
+    {
+      ms = {};
+      ms.state = Matchmaking::State::Matchmaking;
+      return ms;
+    }
+    const bool error = ms.state == Matchmaking::State::ErrorEncountered;
+    const auto mode = Rooms::SharedRoomPlaying() ? Matchmaking::Mode::Teams : s_shared.mode;
+    ms.other_version = s_allow_shared && OmcKitPool::OtherVersion(s_shared.generation);
+    if (MatchState ours; OmcKit::PPOM::MatchState(ours, error && SearchServerLost(),
+                                                  FollowingSearch() ? s_cancel_on_stop : 0,
+                                                  mode, s_shared.code, s_shared.local_code))
+    {
+      ours.paired_twos = s_claimed_pair;
+      ours.other_version = ms.other_version;
+      return ours;
+    }
+    if (error && mode == Matchmaking::Mode::Direct && s_allow_shared &&
+        s_matchmaking->GetConnectAttempts() == 0)
+      OmcKit::PPOM::direct_refusal.Apply(s_shared.generation, ms);
+    if (error)
+      s_cancel_on_stop = 0;  // the game stops asking: nothing may take this search any more
+#endif
     // The pair room ended the 2v2 search (TickPairRoom, PairRoomOver): its line.
     if (!s_pair_error.empty() && ms.state == Matchmaking::State::Idle)
     {
