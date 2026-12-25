@@ -649,6 +649,16 @@ void RollbackManager::Init(Core::System& system)
 #endif
 }
 
+void RollbackManager::PrepareSnapshotMemory(bool whole_machine)
+{
+  if (!m_initialized)
+    return;
+  m_preparation.Start(m_dispatch_thread, {{{m_base_snapshot.mem1, m_mem1_size},
+                                          {m_base_snapshot.mem2, m_mem2_size},
+                                          {m_shadow_mem1, whole_machine ? m_mem1_size : 0},
+                                          {m_shadow_mem2, whole_machine ? m_mem2_size : 0}}});
+}
+
 void RollbackManager::Shutdown()
 {
   if (!m_initialized)
@@ -666,6 +676,9 @@ void RollbackManager::Shutdown()
   m_base_snapshot.valid = false;
   m_shadow_valid = false;
   m_last_slice_frame = -1;
+  m_preparation.Finish(m_dispatch_thread);
+  m_shadow_mem1.reset();
+  m_shadow_mem2.reset();
   m_base_snapshot.mem1.reset();
   m_base_snapshot.mem2.reset();
 
@@ -947,12 +960,11 @@ void RollbackManager::ToggleFrameSave()
 #if ROLLBACK_VALIDATE
     InvalidateValSnapshots();
 #endif
-    OSD::AddMessage(fmt::format("Rollback: frame-save ON  ({} slots)", NUM_SAVE_SLOTS), 3000,
-                    OSD::Color::GREEN);
+    NOTICE_LOG_FMT(BRAWLBACK, "Rollback: frame-save ON ({} slots)", NUM_SAVE_SLOTS);
   }
   else
   {
-    OSD::AddMessage("Rollback: frame-save OFF", 3000, OSD::Color::YELLOW);
+    NOTICE_LOG_FMT(BRAWLBACK, "Rollback: frame-save OFF");
   }
 }
 
@@ -1043,15 +1055,19 @@ void RollbackManager::SaveFrame(Core::System& system, s64 tag, bool full_state, 
     return;
   const auto timing_start = std::chrono::steady_clock::now();
 
-  // Lazy init on the first frame, so we can be sure the game is fully booted when taking the base
-  // snapshot
-  if (!m_base_snapshot.valid)
+  // Base and shadow must both describe the first saved game frame.
+  const bool first = !m_base_snapshot.valid;
+  auto t_prepared = timing_start;
+  auto t_base_copy = timing_start;
+  double prepare_ms = 0;
+  if (first)
   {
     ROLLBACK_ZONE_N("BaseSnapshot::Init");
+    prepare_ms = m_preparation.Finish(m_dispatch_thread);
+    t_prepared = std::chrono::steady_clock::now();
     std::unique_lock lk(m_base_snapshot.mutex);
     CaptureFullRamSnapshot(m_base_snapshot);
-    INFO_LOG_FMT(BRAWLBACK, "Captured base snapshot at brawl frame {}",
-                 m_base_snapshot.brawl_frame);
+    t_base_copy = std::chrono::steady_clock::now();
   }
   if (!m_region_mode && !m_shadow_valid)
   {
@@ -1173,6 +1189,15 @@ void RollbackManager::SaveFrame(Core::System& system, s64 tag, bool full_state, 
     auto ms = [](auto a, auto b) {
       return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count() / 1000.0;
     };
+    if (first)
+    {
+      NOTICE_LOG_FMT(BRAWLBACK,
+                     "First SaveFrame: {:.1f} ms (base snapshot {:.1f}, prep wait {:.1f}, RAM {:.1f}, "
+                     "shadow {:.1f}, slot save {:.1f}), prep work {:.1f} ms, mode {}, brawl frame {}",
+                     ms(timing_start, t_end), ms(timing_start, t_base), ms(timing_start, t_prepared),
+                     ms(t_prepared, t_base_copy), ms(t_base_copy, t_base), ms(t_evict, t_end),
+                     prepare_ms, m_region_mode ? "region" : "whole", m_base_snapshot.brawl_frame);
+    }
     if (ms(timing_start, t_end) > 100.0)
     {
       WARN_LOG_FMT(BRAWLBACK,

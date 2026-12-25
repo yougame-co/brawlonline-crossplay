@@ -151,6 +151,10 @@ public:
     u32 phys_start = 0;  // address & 0x1FFFFFFF
     u32 phys_end = 0;
   };
+#ifdef BO_SHARED_POOL
+  // Optional, CPU thread during loading. Prepare storage only, never capture state here.
+  virtual void PrepareSnapshotMemory(bool /*whole_machine*/) {}
+#endif
   // Gameplay-only snapshots of these ranges (never restoring `exclude`), or the whole machine.
   virtual void BeginRegionMode(const Ranges& ranges, const Ranges& exclude) = 0;
   virtual void EndRegionMode() = 0;
@@ -261,6 +265,12 @@ public:
 
 // The process's engine (Dolphin registers its own at start-up; EmissaryRecomp its own).
 Engine& GetEngine();
+inline void PrepareSnapshotMemory([[maybe_unused]] bool whole_machine)
+{
+#ifdef BO_SHARED_POOL
+  GetEngine().PrepareSnapshotMemory(whole_machine);
+#endif
+}
 void SetEngine(Engine* engine);
 // The process's engine's Identity(), or "unknown" before one is set (never aborts: the online
 // connections can start before any game does).

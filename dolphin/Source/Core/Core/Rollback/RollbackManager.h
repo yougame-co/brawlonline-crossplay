@@ -18,6 +18,7 @@
 #include <vector>
 #include "Core/Brawlback/include/brawlback-common/BrawlbackConstants.h"
 #include "Core/Rollback/DeltaSaveSlot.h"
+#include "Core/Rollback/SnapshotPreparation.h"
 #include "job.h"
 
 // Set to 1 to enable full-RAM shadow snapshots for rollback validation
@@ -49,6 +50,7 @@ public:
 
   void Init(Core::System& system);
   void Shutdown();
+  void PrepareSnapshotMemory(bool whole_machine);
 
   // `tag` names the saved state for SlotsBackForTag (gameplay sessions: the GekkoNet frame whose
   // end it holds); NO_TAG for callers that load by count.
@@ -304,6 +306,7 @@ public:
 
   // Rolling base: full MEM1+MEM2 state at the oldest reachable frame
   RollbackSnapshot m_base_snapshot;
+  SnapshotPreparation m_preparation;
 
   // Whole-machine snapshots: MEM1+MEM2 as the newest save left them (taken with the base
   // snapshot, updated by every save's written granules and every load's restored ones), so that a
