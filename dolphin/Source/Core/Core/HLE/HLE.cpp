@@ -26,6 +26,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/MachineSession.h"
 #include "Core/System.h"
+#include "OmcKitBoot.h"
 
 namespace HLE
 {
@@ -33,7 +34,7 @@ namespace HLE
 static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
-constexpr std::array<Hook, 54> os_patches{{
+constexpr std::array<Hook, 54 + OMC_KIT_START_SLOTS + OMC_KIT_REPLACE_SLOTS> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -96,7 +97,8 @@ constexpr std::array<Hook, 54> os_patches{{
     {"BrawlReverbHiHook", HLE_BrawlReverb::ReverbHiHook, HookType::Replace, HookFlag::Fixed},
     {"BrawlReverbHiReturnHook", HLE_BrawlReverb::ReverbHiReturnHook, HookType::Start, HookFlag::Fixed},
     {"RidersSkinLoopHook", HLE_RidersSkin::SkinLoopHook, HookType::Replace, HookFlag::Fixed},
-    {"RidersSkinLoopEndHook", HLE_RidersSkin::SkinLoopEndHook, HookType::Start, HookFlag::Fixed}
+    {"RidersSkinLoopEndHook", HLE_RidersSkin::SkinLoopEndHook, HookType::Start, HookFlag::Fixed},
+    OMC_KIT_HLE_TABLE,
   }};
 // clang-format on
 
@@ -119,6 +121,7 @@ void Patch(Core::System& system, u32 addr, std::string_view func_name)
 
 void PatchFixedFunctions(Core::System& system)
 {
+  OmcKit::PatchOnExit omc_hooks{system};
   // MIOS puts patch data in low MEM1 (0x1800-0x3000) for its own use.
   // Overwriting data in this range can cause the IPL to crash when launching games
   // that get patched by MIOS. See https://bugs.dolphin-emu.org/issues/11952 for more info.

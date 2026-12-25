@@ -96,6 +96,13 @@
 #include "Core/Rollback/ReplayPlayback.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#include <QMenu>
+#include "OmcKit.h"
+#include "OmcKitFind.h"
+#include "OmcKitPool.h"
+#include "profiles/BrawlOnlineNotices.h"
+#include "profiles/BrawlOnlineSearch.h"
+#include "OmcKitQt.h"
 #include "Core/WiiUtils.h"
 
 #include "DiscIO/DirectoryBlob.h"
@@ -736,6 +743,19 @@ void MainWindow::CreateComponents()
 void MainWindow::ConnectMenuBar()
 {
   setMenuBar(m_menu_bar);
+  const bool enabled = Settings::GetQSettings().value(QStringLiteral("online/sharedPool"), true).toBool();
+  auto* race = OmcKitQt::InstallGameWindow(this);
+  connect(race, &QTimer::timeout, this, [enabled] {
+    Online::Client::AllowShared(enabled && OmcKit::Attached());
+    if (OmcKit::GameSession::Service()) return;
+    const auto waiting = [enabled] {
+      return enabled && OmcKit::Attached() ? Online::Client::SharedSearch() : OmcKit::PPOM::SharedTarget{};
+    };
+    const auto target = waiting();
+    if (target.generation && OmcKit::GameSession::Dispatch(OmcKit::State(), OmcKit::PPOM::ShowNotice)) return;
+    OmcKitPool::Search(target.generation, [waiting](u64 g) { return waiting().generation == g; },
+        [](u64 g) { return Online::Client::SharedSearch(g).generation == g; }, target.target_json.c_str());
+  });
   // File
   connect(m_menu_bar, &MenuBar::Open, this, &MainWindow::Open);
   connect(m_menu_bar, &MenuBar::Exit, this, &MainWindow::close);
@@ -1471,13 +1491,19 @@ bool MainWindow::RequestStop(bool ask)
   // game asks. Not in the playback Dolphin, where closing a replay's window ends the replay.
   bool confirm_on_stop =
       ask && Config::Get(Config::MAIN_CONFIRM_ON_STOP) && !Gprb::Replay::Playback::Following();
+  // Leaving a tournament match always asks. A stop from the YouGame app does not: the app asked.
+  const char* const cup = ask && !m_stop_requested && !OmcKitFind::QuitRequested() ?
+                              Online::Client::CupLeaveQuestion() :
+                              nullptr;
+  confirm_on_stop = confirm_on_stop || cup;
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
   confirm_on_stop = confirm_on_stop || AchievementManager::GetInstance().CheckForModifications();
 #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
   if (confirm_on_stop)
   {
+    // (A second Stop or close while the tournament question is up decides nothing.)
     if (std::exchange(m_stop_confirm_showing, true))
-      return true;
+      return !cup;
 
     Common::ScopeGuard confirm_lock([this] { m_stop_confirm_showing = false; });
 
@@ -1514,13 +1540,18 @@ bool MainWindow::RequestStop(bool ask)
           "Do you want to stop the current emulation? Unsaved achievement modifications detected.");
     }
 #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
+    else if (cup)
+    {
+      message = QString::fromUtf8(cup);
+    }
     else
     {
       message = tr("Do you want to stop the current emulation?");
     }
     auto confirm = ModalMessageBox::question(confirm_parent, tr("Confirm"), message,
                                              QMessageBox::Yes | QMessageBox::No,
-                                             QMessageBox::NoButton, Qt::ApplicationModal);
+                                             cup ? QMessageBox::No : QMessageBox::NoButton,
+                                             Qt::ApplicationModal);
 
     // If a user confirmed stopping the emulation, we do not capture the cursor again,
     // even if the render widget will stay alive for a while.
@@ -1556,7 +1587,8 @@ bool MainWindow::RequestStop(bool ask)
   // session as a closed game does, which the others see as a leave.
   // Nor in the playback Dolphin: a replay saves nothing, and its game shuts down only if it runs
   // (a paused or held replay waits at the loop top), so it stops at once.
-  if (!m_stop_requested && !Machine::IsArmed() && !Gprb::Session::GetLobby().active &&
+  // Nor in a cross-play match, for the same reason.
+  if (!m_stop_requested && !Gprb::InOnlineSession() &&
       !Gprb::Replay::Playback::Following() && UICommon::TriggerSTMPowerEvent())
   {
     m_stop_requested = true;
@@ -1751,7 +1783,8 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
   // If we're running, only start a new game once we've stopped the last.
   if (!Core::IsUninitialized(m_system))
   {
-    if (!RequestStop())
+    // (Another game was opened: that asks only if it would end a tournament match.)
+    if (!RequestStop(Online::Client::CupLeaveQuestion() != nullptr))
       return;
 
     // As long as the shutdown isn't complete, we can't boot, so let's boot later
