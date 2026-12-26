@@ -24,6 +24,7 @@
 #include <thread>
 
 #include "agent_test.hpp"
+#include "dev_site.hpp"
 #include "embed.hpp"
 #include "ring.hpp"
 
@@ -245,17 +246,24 @@ struct Url {
   std::wstring host, path;
   INTERNET_PORT port = 0;
   bool parse(const std::string& text, bool websocket = false) {
-    const std::string prefix = websocket ? "wss://" : "https://";
+#ifdef YOUGAME_DEV_SITE
+    if (!devAddress(text, websocket)) return false;
+    const std::string prefix = websocket ? "ws://" : "http://", web = "http://";
+    const INTERNET_SCHEME scheme = INTERNET_SCHEME_HTTP;
+#else
+    const std::string prefix = websocket ? "wss://" : "https://", web = "https://";
+    const INTERNET_SCHEME scheme = INTERNET_SCHEME_HTTPS;
+#endif
     if (text.compare(0, prefix.size(), prefix) != 0 || text.find_first_of("\r\n") != std::string::npos ||
         text.find('\0') != std::string::npos) return false;
-    std::wstring input = wide(websocket ? "https://" + text.substr(prefix.size()) : text);
+    std::wstring input = wide(web + text.substr(prefix.size()));
     if (input.empty()) return false;
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof parts;
     parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = DWORD(-1);
     parts.dwUserNameLength = parts.dwPasswordLength = DWORD(-1);
     if (!WinHttpCrackUrl(input.c_str(), DWORD(input.size()), 0, &parts) ||
-        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength ||
+        parts.nScheme != scheme || !parts.dwHostNameLength ||
         parts.dwUserNameLength || parts.dwPasswordLength) return false;
     host.assign(parts.lpszHostName, parts.dwHostNameLength);
     path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
@@ -333,14 +341,19 @@ struct Request {
       const std::string ua = onlineUserAgent(label.c_str(), pool.c_str());
       return std::wstring(ua.begin(), ua.end());
     }();
-    session.value = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+#ifdef YOUGAME_DEV_SITE
+    const DWORD proxy = WINHTTP_ACCESS_TYPE_NO_PROXY, flags = 0;
+#else
+    const DWORD proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, flags = WINHTTP_FLAG_SECURE;
+#endif
+    session.value = WinHttpOpen(agent.c_str(), proxy,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.value ||
         !WinHttpSetTimeouts(session.value, 10000, 10000, 30000, persistent ? 0 : 30000)) return false;
     connection.value = WinHttpConnect(session.value, url.host.c_str(), url.port, 0);
     if (!connection.value) return false;
     handle = WinHttpOpenRequest(connection.value, method, url.path.c_str(), nullptr,
-                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!handle) return false;
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     if (!WinHttpSetOption(handle, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy)) {
@@ -357,6 +370,9 @@ struct Request {
 
 HttpReply fetch(const HttpRequest& input) {
   HttpReply out;
+#ifdef YOUGAME_DEV_SITE
+  if (!input.bearer.empty()) return out;
+#endif
   Url url;
   if (!url.parse(input.url) || input.body.size() > MAXDWORD || input.method.empty() ||
       input.method.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos ||
@@ -771,9 +787,13 @@ public:
   }
   std::string loadSecret(const std::string& name) override {
     auto target = secretTarget(name);
+    unread_ = true;
     if (target.empty()) return {};
     PCREDENTIALW credential = nullptr;
-    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential)) return {};
+    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential)) {
+      unread_ = GetLastError() != ERROR_NOT_FOUND;
+      return {};
+    }
     std::string value;
     quiet([&] {
       if (credential->CredentialBlobSize <= 2500 && credential->CredentialBlobSize)
@@ -782,8 +802,10 @@ public:
     if (credential->CredentialBlob)
       SecureZeroMemory(credential->CredentialBlob, credential->CredentialBlobSize);
     CredFree(credential);
+    unread_ = value.empty();
     return value;
   }
+  bool secretUnread() const override { return unread_; }
   bool saveSecret(const std::string& name, const std::string& value) override {
     auto target = secretTarget(name);
     if (target.empty() || value.size() > 2500) return false;
@@ -974,6 +996,7 @@ private:
   std::shared_ptr<yglink::embed::Engine> engine_;
   std::array<HANDLE, 3> pending_{};
   std::vector<std::weak_ptr<SocketState>> sockets_;
+  bool unread_ = false;
   static std::wstring secretTarget(const std::string& name) {
     if (name.empty() || name.find('\0') != std::string::npos) return {};
     auto text = wide(name);

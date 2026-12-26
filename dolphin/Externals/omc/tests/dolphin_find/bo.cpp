@@ -20,6 +20,7 @@
 #include "room_refusals.h"
 #include "omc/brawl_pplus0.h"
 #include "omc/record.h"
+#include "omc/udp.h"
 #include "match_camera.h"
 #include "yougame_online.h"
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <vector>
 
 static void (*clean_pad)(uint8_t*);
 static int skip_offers;
@@ -234,6 +236,8 @@ extern "C" const omc_drv_plan* room_frame(omc_drv*, const void* pads)
   std::memcpy(theirs, mine, n);
   theirs[3] = status.host;
   theirs[4] = 5;
+  if (!one_seed)
+    theirs[7 + 8] = 0x0B;  // different C-stick action on the other port
   setup_len = callbacks.setup(ctx, status.host ? mine : theirs, n, status.host ? theirs : mine, n,
                               setup_bytes, sizeof setup_bytes);
   if (one_seed)
@@ -316,6 +320,68 @@ struct RoomCamera
   bool Own() const { return aspect() == (standard ? STANDARD : WIDE); }
 };
 
+// Exercise the real feature offers, without a socket or the fixture driver's fake status.
+struct LayoutLink
+{
+  using Packets = std::vector<std::vector<uint8_t>>;
+  Packets packets[2];
+  omc_session* sessions[2]{};
+
+  LayoutLink(const char* build, bool offer, bool queue)
+  {
+    uint8_t shared[16]{}, fp[32]{};
+    for (int i : {0, 1})
+    {
+      omc_config c{};
+      c.struct_size = sizeof c;
+      c.host = i == 0 ? status.host : !status.host;
+      c.profile = OMC_BPP0_PROFILE;
+      c.build = i ? build : "BO 0.2.65";
+      c.engine_release = "fixture";
+      c.secret = shared;
+      c.secret_len = sizeof shared;
+      c.input_bytes = OMC_BPP0_PAD_BYTES;
+      c.first_frame = OMC_BPP0_START_FRAME;
+      c.frame_us = 16683;
+      c.hash_every = OMC_BPP0_EVERY;
+      c.ctx = &packets[1 - i];
+      c.send = [](void* ctx, const void* data, size_t len) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        static_cast<Packets*>(ctx)->emplace_back(bytes, bytes + len);
+      };
+      sessions[i] = omc_session_new(&c);
+      CHECK(sessions[i] && !omc_offer_mode(sessions[i], OMC_BPP0_1V1, fp));
+    }
+    profile->OfferFeatures(sessions[0]);
+    if (offer)
+      CHECK(!omc_offer_pad_layouts(sessions[1]));
+    for (int pass = 0; pass < 4; ++pass)
+      for (int i : {0, 1})
+      {
+        if (pass)
+        {
+          for (const auto& packet : packets[i])
+            omc_receive(sessions[i], packet.data(), packet.size(), omc_now_us());
+          packets[i].clear();
+        }
+        int count;
+        omc_update(sessions[i], omc_now_us(), &count);
+      }
+    for (auto* session : sessions)
+    {
+      omc_peer_info peer{};
+      CHECK(!omc_peer(session, &peer) && bool(omc_pad_layouts(session)) == offer);
+    }
+    profile->Connected(sessions[0], queue);
+  }
+
+  ~LayoutLink()
+  {
+    for (auto* session : sessions)
+      omc_session_free(session);
+  }
+};
+
 static void RoomTest(bool friends, bool host, const char* screen = nullptr)
 {
   using namespace OmcKit;
@@ -340,11 +406,34 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   g.Set8(0x800050B8 + 0x5C * own, 3);
   g.Set8(0x800050BD + 0x5C * own, 2);
   g.Set8(0x800050B8 + 0x5C * other, 5);
-  g.Set8(0x80006025, 1);
+  g.Set8(0x80006025, 0);
+  g.Set8(0x80008810, 3);
+  g.Set8(0x8000701F, 2);  // last Special Versus row
+  constexpr uint32_t cm = 0x804E0000;
+  const auto add_line = [&](uint32_t offset, uint32_t value) {
+    constexpr char text[] = "Input Buffer:  %d";
+    g.Set16(cm + offset, 0x40);
+    g.Set8(cm + offset + 2, 1);
+    g.Set8(cm + offset + 6, 0x20);
+    g.Set32(cm + offset + 8, value);
+    CHECK(g.Write(cm + offset + 0x20, text, sizeof text));
+  };
+  g.Set8(cm + 8, 0);
+  g.Set8(cm + 12, 0);
+  if (host)
+    add_line(0x100, 3);  // the guest's menu loads only at stage creation
   g.Set8(0x80007002, 1);
   g.Set8(0x80007004, 7);
   g.Set8(0x80007006, 10);
   g.Set8(0x80007008, 5);
+  // The live table still has the previous game's layout. Only this seat picked tag 1.
+  constexpr uint32_t config = 0x805B7480, tag = 0x80010000 + 0x124 + 0xE0;
+  constexpr uint8_t layout[12]{2, 3, 4, 10, 11, 12, 0, 1, 12, 3, 2, 0x81};
+  g.Set32(0x80004028, 0x80010000);
+  g.Set16(tag, 'A');
+  CHECK(g.Write(tag + 0x14, layout, sizeof layout));
+  g.Set8(0x800050B8 + 0x5C * own + 0x18, friends ? 0x78 : 1);
+  g.Set8(config + 12 * own + 8, 4);
   std::optional<RoomCamera> camera;
   one_seed = screen != nullptr;
   if (screen)
@@ -356,6 +445,8 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   status.state = "choosing";
   status.peer.mode = friends ? OMC_BPP0_FRIENDS : OMC_BPP0_1V1;
   callbacks.note(callbacks.ctx, "connected", "");
+  LayoutLink link(screen ? "orca 0.9.169" : "orca 0.9.170", !screen, false);
+  const bool custom = !screen && !friends;
   CHECK(!GameSession::Claim());
   // Even a valid stale Unranked lock must not supply this room's pick.
   auto& lock = Gprb::Session::local;
@@ -425,7 +516,21 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   g.Set8(0x800050B9 + 0x5C * own, 1);
   for (auto hook : profile->Hooks())
     if (hook.address == 0x806DCE94)
+    {
+      if (friends && !camera)
+      {
+        // First a standard match breaks off. No menu pass before the host picks friends rules.
+        status.peer.mode = OMC_BPP0_1V1;
+        profile->OnHook(hook.id, g, cpu);
+        CHECK(g.U8(0x80007004) == 4 && !g.U8(0x80008810));
+        profile->Ended("break-off");
+        setup_len = 0;
+        status.peer.mode = OMC_BPP0_FRIENDS;
+        g.Set8(0x800050BD, 2);  // the same local costume again
+        profile->Boundary(g);
+      }
       profile->OnHook(hook.id, g, cpu);
+    }
   if (camera)
   {
     camera->Setup();
@@ -434,8 +539,14 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   auto setup = std::make_unique<omc_bpp0_setup>();
   CHECK(setup_len && !omc_bpp0_setup_decode(setup.get(), setup_bytes, setup_len));
   CHECK(setup->ports[own].character == 3 && setup->ports[other].character == 5);
+  CHECK(custom ? !std::memcmp(setup->pad_layout[own], layout, 11) : setup->pad_layout[own][8] == 5);
+  CHECK(setup->pad_layout[own][11] == 0x80 && setup->pad_layout[other][8] == (screen ? 5 : 0x0B));
   CHECK(setup->ports[0].stocks == (friends ? 7 : 4) && setup->ports[1].stocks == setup->ports[0].stocks);
   CHECK(g.U8(0x80007004) == setup->ports[0].stocks && g.U8(0x80007008) == (friends ? 5 : 8));
+  CHECK(!g.U8(0x8000701F) && g.U8(0x80008810) == (friends ? 3 : 0));
+  CHECK(g.U8(0x80006025) == !friends);
+  CHECK(!g.U32(cm + 0x108) && g.U8(cm + 8) == host && g.U8(cm + 12) == host);
+  add_line(0x140, 5);  // same name, later address, different original value
   CHECK(!profile->menu_setup.has_value() && !GameSession::Claim());
   // The real BO profile holds the countdown, then takes its first rollback
   // input at the game's frame boundary. The menu and countdown stay untouched.
@@ -488,7 +599,12 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
     }
   }
   CHECK(start_polls >= 4 && !std::strcmp(status.state, "playing"));
+  CHECK(g.U8(config + 12 * own + 8) == (custom ? 12 : 5) && g.U8(config + 12 * own + 11) == 0x80);
+  CHECK(g.U8(config + 12 * other + 8) == (screen ? 5 : 0x0B));
+  uint8_t saved[12];
+  CHECK(g.Read(tag + 0x14, saved, sizeof saved) && !std::memcmp(saved, layout, sizeof layout));
   CHECK(*loop.lr == 0x80001234 && ppc.gpr[3] == 42);
+  CHECK(!g.U32(cm + 0x148) && g.U8(cm + 8) == 1 && g.U8(cm + 12) == 1);
   for (uint32_t f = 1; f + 1 < OMC_BPP0_START_FRAME; ++f)
   {
     g.Set32(frame + 4, f);
@@ -565,6 +681,13 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   status.state = "over";
   scene("scVsResult");
   FrameBoundary();
+  if (host)  // the other case goes straight to the menu after a break-off
+  {
+    for (auto hook : profile->Hooks())
+      if (hook.address == 0x800171B4)
+        profile->OnHook(hook.id, g, loop);
+    CHECK(!g.U8(0x8000701F) && g.U8(0x80007004) == setup->ports[0].stocks);
+  }
   if (camera)
   {
     camera->Outside(false);
@@ -574,6 +697,7 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   CHECK(profile->GameOwnsSetup() && Pad(other, &pad) && pad.button == 0x100);
   CHECK(system.determinism == std::vector<bool>({true, false}));
   CHECK(Pad(own, &pad) == !host);
+  add_line(0xC0, 7);  // appeared after the match, never borrowed
   scene("muMenuMain");
   FrameBoundary();
   if (camera)
@@ -587,6 +711,10 @@ static void RoomTest(bool friends, bool host, const char* screen = nullptr)
   for (auto hook : profile->Hooks())
     if (hook.address == 0x800171B4)
       profile->OnHook(hook.id, g, loop);
+  CHECK(g.U8(0x80007004) == 7 && g.U8(0x80007008) == 5 && g.U8(0x8000701F) == 2);
+  CHECK(g.U8(0x80008810) == 3 && !g.U8(0x80006025));
+  CHECK(g.U32(cm + 0xC8) == 7 && g.U32(cm + 0x108) == (host ? 3u : 0u));
+  CHECK(g.U32(cm + 0x148) == 5 && !g.U8(cm + 8) && !g.U8(cm + 12));
   CHECK(g.U8(0x800050B8 + 0x5C * own) == 3 && g.U8(0x800050B9 + 0x5C * own) == 0);
   callbacks.note(callbacks.ctx, "meeting", "");
   status.state = "choosing";
@@ -2416,6 +2544,39 @@ int main(int argc, char** argv)
   lock.stage_pick = 0x21;
   lock.port_values[0] = 1;
   lock.port_values[12] = 4;
+  lock.port_values[13] = 0xFF;  // invalid action falls back to the default shield
+  lock.port_values[23] = 0x81;
+  std::unique_ptr<LayoutLink> link;
+  if (!series)
+  {
+    const auto check = [&](const char* build, bool offers, bool custom) {
+      link = std::make_unique<LayoutLink>(build, offers, true);
+      CHECK(callbacks.picks(ctx, mine, sizeof mine) == 21);
+      constexpr uint8_t defaults[]{3, 3, 4, 10, 11, 12, 0, 1, 5, 2, 2, 0x80};
+      if (custom)
+        CHECK(mine[7] == 4 && mine[8] == 3 && mine[18] == 0x80);
+      else
+        CHECK(!std::memcmp(mine + 7, defaults, sizeof defaults));
+      CHECK(lock.port_values[23] == 0x81);
+    };
+    check("orca 0.9.170", true, true);
+    check("orca 0.9.169", false, false);
+    check("BO 0.2.64", false, true);
+    check("Dolphin", false, false);
+    omc_status_v4 group{};
+    group.roster.n_peers = 4;
+    for (auto& peer : group.peers)
+    {
+      peer.connected = 1;
+      peer.build = "BO 0.2.64";
+    }
+    profile->ConnectedGroup(group);
+    CHECK(callbacks.picks(ctx, mine, sizeof mine) == 21 && mine[7] == 4);
+    group.peers[2].build = "orca 0.9.169";
+    profile->ConnectedGroup(group);
+    CHECK(callbacks.picks(ctx, mine, sizeof mine) == 21 && mine[7] == 3);
+    check("Brawlback", true, true);
+  }
   const auto n = callbacks.picks(ctx, mine, sizeof mine);
   if (series)
   {
@@ -2555,7 +2716,7 @@ int main(int argc, char** argv)
   CHECK(loaded.driver == DriverState::Loading && lobby && lobby->connected && lobby->setup_ready);
   CHECK(lobby->stage == 0x21 && lobby->game == 1 && lobby->players[0].costume == 0x40);
   CHECK(lobby->players[1].char_kind == 5 && lobby->players[1].costume == 0x80);
-  CHECK(lobby->players[0].port_values[12] == 4);
+  CHECK(lobby->players[0].port_values[12] == 4 && lobby->players[0].port_values[23] == 0x80);
   // PPOM's VS call consumes the accepted setup without reading a local VS pick or waiting.
   uint32_t regs[32]{};
   OmcKit::Cpu cpu{regs};

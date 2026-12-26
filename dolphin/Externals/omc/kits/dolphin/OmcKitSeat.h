@@ -11,6 +11,7 @@
 #include "InputCommon/GCAdapter.h"
 #include "OmcKit.h"
 #include "OmcKitFind.h"
+#include "../../../yougame/yougame_dolphin_adapter.h"
 
 namespace OmcKit
 {
@@ -48,7 +49,8 @@ inline void LeasePorts(uint8_t mask, std::chrono::steady_clock::time_point now)
         continue;
       }
       if (device != SIDEVICE_NONE &&
-          (device != SIDEVICE_WIIU_ADAPTER || GCAdapter::DeviceConnected(port)))
+          (device != SIDEVICE_WIIU_ADAPTER ||
+           YouGameAdapter::PortConnected(port, GCAdapter::DeviceConnected(port))))
         continue;
       lease = Lease{Config::GetLayer(layer)->Get<SIDevices>(info.GetLocation()), now};
       Config::SetCurrent(info, SIDEVICE_GC_CONTROLLER);

@@ -100,6 +100,7 @@ public:
     return it!=pending_.end() && it->second.generation==generation_ && it->second.type=="hello";
   } // loop thread
   bool guest() const { return active_.guest && (mode_=="queue" || mode_=="room"); }
+  bool matchActive() const { return phase_=="matched"; } // from link publication through teardown, including guests
   int64_t playing() const { return withoutApp_ && !guest() && phase_=="matched" ? conn_ : 0; }
   bool localBroker() const { return guest() || localAccount_; }
   void find(const std::string& mode, const std::string& target);
@@ -139,7 +140,16 @@ private:
   void compareAppAccount(const std::string&,const std::string&);
   bool chooseAccount(const json::Value&);
   bool guestRequest();
+  void directRequest();
+  std::string directTo_; // the opponent as asked for: a connect code, or a friend's name
   bool guestRoom() const { return mode_=="room" && guest(); }
+  // Direct or a four-letter room with the YouGame account. The site knows the player's own connect code.
+  bool codeSearch_ = false;
+  std::string codeRoom_; // the long id behind the last one. The next game goes back to it, no invite needed.
+  bool accountDirect() const { return directUntil_ && !guest(); }
+  bool accountCode() const { return (codeSearch_ || directUntil_) && !guest(); }
+  bool codeRoom() const { return guestRoom() || accountCode(); }
+  bool codeAnswered(const V& result) const;
   void roomRefused(const V&);
   void roomEnded(const std::string& text, const std::string& code);
   // roomGone_: this seat's room is over, so nothing rejoins it; a match on its own link plays on.

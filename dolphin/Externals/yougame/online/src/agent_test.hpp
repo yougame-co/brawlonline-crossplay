@@ -1,6 +1,7 @@
 // An agent test seat (YOUGAME_AGENT_TEST=1 in its environment) plays on staging only, never on
 // production. Real players never have the variable, so nothing changes for them.
 #pragma once
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -46,13 +47,14 @@ inline std::string onlineUserAgent(const char* label, const char* pool) {
   return ua;
 }
 
-// The agent wrappers intercept network calls only. Forward everything else to the same platform.
+// Forward operations that a particular test wrapper does not override.
 class AgentPlatform : public Platform {
 public:
   explicit AgentPlatform(std::unique_ptr<Platform> inner) : p_(std::move(inner)) {}
   bool openBrowser(const std::string& url) override { return p_->openBrowser(url); }
   std::string random(size_t n) override { return p_->random(n); }
   std::string loadSecret(const std::string& name) override { return p_->loadSecret(name); }
+  bool secretUnread() const override { return p_->secretUnread(); }
   bool saveSecret(const std::string& name, const std::string& value) override { return p_->saveSecret(name, value);}
   std::shared_ptr<void> lock(const std::string& name) override { return p_->lock(name); }
   std::string nativeConfig() override { return p_->nativeConfig(); }
@@ -103,5 +105,38 @@ private:
     return true;
   }
   bool said_ = false;
+};
+
+// One fresh staging run. The same platform serves the host and Match's app-account comparison.
+// No previous result queue is inherited. Only an explicitly supplied test folder can supply files.
+class FreshAgent final : public StagingOnly {
+public:
+  FreshAgent(std::unique_ptr<Platform> inner, const char* data) : StagingOnly(std::move(inner)) {
+    if (data && *data) root_ = p_->replayDataDir(data);
+  }
+  std::string loadSecret(const std::string& name) override {
+    const auto it = store_.find(name);
+    return it == store_.end() ? "" : it->second;
+  }
+  bool secretUnread() const override { return false; }
+  bool saveSecret(const std::string& name, const std::string& value) override {
+    if (value.empty()) store_.erase(name); else store_[name] = value;
+    return true;
+  }
+  ReplayJournalFile replayJournal(const std::string& key) override {
+    return {journal_[key], [this,key](const std::string& data) {
+      if (data.empty()) journal_.erase(key); else journal_[key] = data;
+      return true;
+    }};
+  }
+  ReplayJournalFile replayWatch(const std::string& key) override { return replayJournal(key); }
+  std::string replayDataDir(const std::string&) override { return root_; }
+  std::vector<std::string> listFiles(const std::string& dir, const std::string& suffix) override {
+    if (root_.empty() || p_->replayDataDir(dir) != p_->replayDataDir(root_ + "/Receipts")) return {};
+    return p_->listFiles(dir, suffix);
+  }
+private:
+  std::string root_;
+  std::map<std::string, std::string> store_, journal_;
 };
 }  // namespace ygonline

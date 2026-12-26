@@ -9,8 +9,8 @@ namespace ygonline {
 namespace {
 using V = json::Value;
 using T = V::Type;
-enum class Fields { None, List, Join, Leave, CheckIn, Watch, Rank, Chat, Say, Delete, Mute, Accept, Decline };
-enum class Result { Page, Cups, Cup, Ok, Seat, Watch, Rank, Chat, Invites, Decision };
+enum class Fields { None, Heartbeat, Read, Send, Invite, Friend, List, Join, Leave, CheckIn, Watch, Rank, Chat, Say, Delete, Mute, Accept, Decline };
+enum class Result { Page, Heartbeat, Unread, Messages, Message, SentInvite, Friend, Friends, Cups, Cup, Ok, Seat, Watch, Rank, Chat, Invites, Decision };
 struct Route {
   const char *type, *method, *path;
   Fields fields;
@@ -18,6 +18,12 @@ struct Route {
   bool publicRead = false;
 };
 constexpr Route routes[] = {
+  {"presenceHeartbeat", "POST", "/api/presence", Fields::Heartbeat, Result::Heartbeat},
+  {"messagesSend", "POST", "/api/chats/{user}/messages", Fields::Send, Result::Message},
+  {"messagesRead", "GET", "/api/chats/{user}/messages", Fields::Read, Result::Messages},
+  {"messagesUnread", "GET", "/api/chats/unread", Fields::None, Result::Unread},
+  {"invitesSend", "POST", "/api/multiplayer/invite", Fields::Invite, Result::SentInvite},
+  {"friendAction", "POST", "/api/friends", Fields::Friend, Result::Friend},
   {"tournamentsList", "GET", "/api/tournaments/game?slug={game}&part=list", Fields::List, Result::Cups, true},
   {"tournamentsMine", "GET", "/api/tournaments/game?slug={game}&part=mine", Fields::None, Result::Cups},
   {"tournamentsGet", "GET", "/api/tournaments/{cup}?for=game&slug={game}", Fields::None, Result::Cup, true},
@@ -27,7 +33,7 @@ constexpr Route routes[] = {
   {"tournamentsPlay", "GET", "/api/tournaments/{cup}?for=game&slug={game}", Fields::None, Result::Seat},
   {"liveWatch", "POST", "/api/multiplayer/ticket", Fields::Watch, Result::Watch, true},
   {"friendsLive", "GET", "/api/friends/live?slug={game}", Fields::None, Result::Page},
-  {"friendsList", "GET", "/api/games/{game}/social?part=friends", Fields::None, Result::Page},
+  {"friendsList", "GET", "/api/games/{game}/social?part=friends", Fields::None, Result::Friends},
   {"friendsLobbies", "GET", "/api/friends/lobbies?slug={game}", Fields::None, Result::Page},
   {"mpRank", "GET", "/api/multiplayer/rank?slug={game}", Fields::Rank, Result::Rank, true},
   {"gameChat", "GET", "/api/games/{game}/chat", Fields::Chat, Result::Chat, true},
@@ -41,6 +47,13 @@ constexpr Route routes[] = {
   {"invitesDecline", "PATCH", "/api/multiplayer/invites", Fields::Decline, Result::Decision},
 };
 std::string str(const V& v, const char* key) { return v.str(key).value_or(""); }
+std::string username(const V& m) {
+  auto name = str(m, "username");
+  if (!name.empty() && name.front() == '@') name.erase(0, 1);
+  for (auto& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+  if (name.size() > 30 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != name.npos) return {};
+  return name;
+}
 bool uuid(const std::string& id) {
   if (id.size() != 36) return false;
   for (size_t i = 0; i < id.size(); ++i) {
@@ -122,6 +135,17 @@ void Host::siteCall(const V& m, SiteDone done, bool poll) {
   if (type == "replayList" || type == "replayRead") return sharedReplay(m, done);
   const auto it = std::find_if(std::begin(routes), std::end(routes), [&](const Route& r) { return type == r.type; });
   if (it == std::end(routes)) return done(Answer::bad("notYet", "Open the YouGame app to use this."), 0);
+  if (it->result == Result::Unread && m.get("watch")) {
+    const auto watch = m.flag("watch");
+    if (!watch) return done(Answer::bad("bad_request", "Choose whether to watch messages."), 0);
+    if (!*watch) {
+      // Preserve both the pending caller's answer and the request deadline across a pause.
+      ++inbox_.watch;
+      inbox_.watching = inbox_.baseline = false;
+      inbox_.deferred.clear();
+      return done(Answer::good(R"({"watch":false})"), 0);
+    }
+  }
   if (refresh_.empty() && !it->publicRead) return done(SIGNED_OUT, 0);
   if (testBuild_ && (type == "friendsLive" || type == "friendsLobbies" || type == "gameChatMute" || type == "gameChatMutes"))
     return done(Answer::bad("test_build", "This feature needs the main build. Open it on YouGame."), 0);
@@ -137,7 +161,62 @@ void Host::siteCall(const V& m, SiteDone done, bool poll) {
   const bool standing = m.flag("standing") == true, live = m.flag("live") == true;
   const bool accept = it->fields == Fields::Accept;
   switch (it->fields) {
-    case Fields::None: break;
+    case Fields::None:
+      if (it->result == Result::Unread) return unreadMessages(std::move(r), std::move(done), poll);
+      break;
+    case Fields::Heartbeat: {
+      const auto session = str(m, "session");
+      if (!uuid(session)) return done(Answer::bad("bad_request", "Start the game again to update your activity."), 0);
+      Object body;
+      body.str("slug", slug_).str("session", session);
+      if (m.flag("end") == true) body.flag("end", true);
+      r.body = body.text();
+      break;
+    }
+    case Fields::Read: case Fields::Send: {
+      const auto name = username(m);
+      if (name.empty() || poll) return done(Answer::bad("bad_request", "Choose a player to message."), 0);
+      r.url.replace(r.url.find("{user}"), 6, name);
+      if (it->fields == Fields::Send) {
+        const auto message = str(m, "text");
+        if (message.empty()) return done(Answer::bad("empty_message", "Write a message first."), 0);
+        r.body = Object().str("text", message).text();
+        break;
+      }
+      r.url += "?limit=51"; // one extra row tells us whether there is an older page
+      if (m.flag("opened") != true) r.url += "&peek=1";
+      if (m.get("before")) {
+        const auto before = str(m, "before");
+        if (before.size() < 19 || before.size() > 40 || before.find_first_not_of("0123456789T:.+Z-") != before.npos ||
+            !timestamp(before)) return done(Answer::bad("bad_request", "Refresh the chat and try again."), 0);
+        r.url += "&before=" + encode(before);
+      }
+      break;
+    }
+    case Fields::Invite: {
+      const auto name = username(m), mode = str(m, "mode");
+      if (poll || name.empty()) return done(Answer::bad("bad_request", "Choose a player to invite."), 0);
+      if (m.get("mode") && (mode.empty() || mode.size() > 32 ||
+          mode.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != mode.npos))
+        return done(Answer::bad("bad_request", "Choose a mode from the game."), 0);
+      if (m.get("room") && !room(code)) return done(Answer::bad("bad_request", "Choose a lobby to invite from."), 0);
+      Object body;
+      body.str("slug", slug_).str("username", name);
+      if (!mode.empty()) body.str("mode", mode);
+      if (!code.empty()) body.str("code", code);
+      r.body = body.text();
+      break;
+    }
+    case Fields::Friend: {
+      const auto action = str(m, "action"), name = username(m);
+      if (action != "add" && action != "accept")
+        return done(Answer::bad("on_yougame", "Manage friends on the YouGame friends page."), 0);
+      if (poll || m.flag("approved") != true)
+        return done(Answer::bad("not_approved", "Choose Add or Accept to confirm."), 0);
+      if (name.empty()) return done(Answer::bad("bad_request", "Check the username and try again."), 0);
+      r.body = Object().str("username", name).str("action", action == "add" ? "request" : "accept").flag("approved", true).text();
+      break;
+    }
     case Fields::List:
       if (m.get("state")) {
         const auto state = str(m, "state");
@@ -168,7 +247,7 @@ void Host::siteCall(const V& m, SiteDone done, bool poll) {
       }
       if (!standing) r.url += "&self=1";
       if (testBuild_) {
-        if (branchId_.empty()) return done(Answer::bad("unknown_build", "Missing test ladder. Open the latest build on YouGame."), 0);
+        if (branchId_.empty()) return done(Answer::bad("unknown_build", "This version is out of date. Open the latest build on YouGame."), 0);
         r.url += "&branch=" + encode(branchId_) + "&build=" + encode(buildId_);
       }
       if (m.flag("history") == true) r.url += "&history=1";
@@ -233,17 +312,70 @@ void Host::siteCall(const V& m, SiteDone done, bool poll) {
     });
   }
 
-  siteRequest(r, false, [this, it, type, standing, live, poll, code, done, generation = feedGeneration_](Answer a, int wait) {
+  siteRequest(r, false, [this, it, type, standing, live, poll, code, name = username(m), done, generation = feedGeneration_](Answer a, int wait) {
     if (poll && generation != feedGeneration_) return;
     auto page = a.ok ? json::parseLoose(a.result) : std::optional<V>{};
     const auto invalid = Answer::bad("badReply", "Couldn't read the reply. Try again.");
     if (!page) {
+      if (generation == feedGeneration_ && (type == "messagesRead" || type == "messagesSend") &&
+          (a.code == "sign_in_again" || a.code == "signedOut")) {
+        stopMessages();
+        inbox_.last = a;
+      }
       if (poll && feeds_.count(type)) follow(type, {}, true, wait);
       return done(a.ok ? invalid : a, wait);
     }
     const auto& v = *page;
     switch (it->result) {
       case Result::Page: break;
+      case Result::Heartbeat: {
+        const auto playing = v.integer("playing", 0, 9007199254740991);
+        a = playing ? Answer::good(Object().num("playing", *playing).text()) : invalid;
+        break;
+      }
+      case Result::Unread: break; // handled above
+      case Result::Messages: {
+        const auto* rows = v.get("messages");
+        if (!rows || rows->type != T::Array || rows->array.size() > 51) return done(invalid, 0);
+        for (const auto& row : rows->array)
+          if (!row.str("id") || !row.str("from") || !row.str("text") || !row.str("at")) return done(invalid, 0);
+        const bool more = rows->array.size() > 50;
+        const auto older = more ? str(rows->array[1], "at") : "";
+        if (more && !timestamp(older)) return done(invalid, 0);
+        std::string messages = "[";
+        for (size_t i = more ? 1 : 0; i < rows->array.size(); ++i) {
+          if (messages.size() > 1) messages += ",";
+          messages += dump(rows->array[i]);
+        }
+        a = Answer::good(Object().raw("messages", messages + "]").raw("older", more ? json::quote(older) : "null").text());
+        break;
+      }
+      case Result::Message:
+        if (!v.str("id") || !v.str("at")) a = invalid;
+        else a = Answer::good(Object().str("id", str(v, "id")).str("at", str(v, "at")).text());
+        break;
+      case Result::SentInvite: {
+        const auto* to = v.get("to");
+        const auto sent = str(v, "code");
+        if (!room(sent) || (!code.empty() && code != sent) || !to || to->str("username") != name) return done(invalid, 0);
+        Object recipient;
+        recipient.str("username", name);
+        if (to->str("display_name")) recipient.str("display_name", str(*to, "display_name"));
+        else recipient.raw("display_name", "null");
+        a = Answer::good(Object().str("room", sent).raw("to", recipient.text()).text());
+        break;
+      }
+      case Result::Friend: {
+        const auto state = str(v, "state");
+        a = state == "requested" || state == "friends" ? Answer::good(Object().str("state", state).text()) : invalid;
+        break;
+      }
+      case Result::Friends: {
+        const auto *friends = v.get("friends"), *incoming = v.get("incoming"), *outgoing = v.get("outgoing");
+        if (!friends || friends->type != T::Array || (incoming && incoming->type != T::Array) ||
+            (outgoing && outgoing->type != T::Array)) a = invalid;
+        break;
+      }
       case Result::Cups:
         if (!v.get("cups") || v.get("cups")->type != T::Array) a = invalid;
         break;
@@ -296,6 +428,100 @@ void Host::siteCall(const V& m, SiteDone done, bool poll) {
   });
 }
 
+// Only a game's messagesUnread call starts this feed. A missed deadline stays due, so
+// the session pump makes just one check when a match ends, even after a long set.
+void Host::checkMessages() {
+  if (!inbox_.watching || !inbox_.next || inbox_.pending) return;
+  if (!inbox_.deferred.empty() && !(matchActive && matchActive())) {
+    auto event = std::move(inbox_.deferred);
+    inbox_.deferred.clear();
+    push(event);
+  }
+  if (!inbox_.watching || loop_.now() < inbox_.next || (matchActive && matchActive())) return;
+  siteCall(*json::parse(R"({"type":"messagesUnread"})"), [](Answer, int) {}, true);
+}
+
+void Host::unreadMessages(HttpRequest request, SiteDone done, bool poll) {
+  const auto busy = Answer::bad("busy", "Try checking your messages again in a moment.");
+  if (appStarted_ || stopped_) return done(Answer::bad("notAvailable", "Open messages in YouGame."), 0);
+  if (inbox_.last.code == "sign_in_again" || inbox_.last.code == "signedOut") return done(inbox_.last, 0);
+  if (!poll) inbox_.watching = true;
+  if (inbox_.pending) return done(busy, 0);
+  const auto now = loop_.now();
+  if (inbox_.next > now)
+    return done(inbox_.last, inbox_.last.ok ? 0 : int((inbox_.next - now + 999) / 1000));
+  if (matchActive && matchActive()) {
+    inbox_.next = now + 1;
+    inbox_.last = busy;
+    return done(busy, 0);
+  }
+  inbox_.pending = true;
+  auto finish = [this, generation = inboxGeneration_, watch = inbox_.watch, done, poll](Answer a, int wait) {
+    if (generation != inboxGeneration_)
+      return done(inbox_.last.code == "sign_in_again" ? inbox_.last : SIGNED_OUT, 0);
+    inbox_.pending = false;
+    if (a.code == "sign_in_again" || a.code == "signedOut") {
+      stopMessages();
+      inbox_.last = a;
+      return done(a, wait);
+    }
+    bool arrival = false;
+    std::string chats = "[";
+    int64_t total = 0;
+    if (a.ok) {
+      const auto page = json::parseLoose(a.result);
+      const auto* rows = page ? page->get("chats") : nullptr;
+      const auto invalid = Answer::bad("badReply", "Couldn't check your messages. Try again.");
+      if (!rows || rows->type != T::Array) a = invalid;
+      std::map<std::string, int64_t> latest;
+      if (a.ok) for (const auto& row : rows->array) {
+        const auto from = str(row, "from"), at = str(row, "at");
+        const auto count = row.integer("unread", 1, 9007199254740991);
+        const auto when = at.size() <= 40 && at.find_first_not_of("0123456789T:.+Z-") == at.npos ? timestamp(at) : 0;
+        if (from.empty() || from.size() > 30 || from.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != from.npos ||
+            !count || *count > 9007199254740991 - total || !when || !latest.emplace(from, when).second) {
+          a = invalid;
+          break;
+        }
+        total += *count;
+        const auto old = inbox_.latest.find(from);
+        if (old == inbox_.latest.end() || when > old->second) arrival = true;
+        if (chats.size() > 1) chats += ",";
+        chats += Object().str("from", from).num("unread", *count).str("at", at).text();
+      }
+      if (a.ok && page->integer("total", 0, 9007199254740991) != total) a = invalid;
+      if (a.ok) {
+        chats += "]";
+        a = Answer::good(Object().num("total", total).raw("chats", chats).text());
+        const bool current = inbox_.watching && watch == inbox_.watch;
+        arrival = arrival && current && inbox_.baseline;
+        if (current) {
+          inbox_.baseline = true;
+          inbox_.latest = std::move(latest);
+        }
+      }
+    }
+    // Spread requests by up to five seconds. Use exponential delays like replay retries
+    // and respect a longer server wait. No retry loop on malformed or busy replies.
+    inbox_.failures = a.ok ? 0 : std::min(inbox_.failures + 1, 8);
+    const auto random = platform_.random(1);
+    const auto jitter = random.empty() ? 0 : uint8_t(random[0]) * 20;
+    const auto delay = std::max<int64_t>(60000LL << inbox_.failures, 1000LL * std::max(wait, a.retryAfter));
+    inbox_.next = loop_.now() + delay + jitter;
+    inbox_.last = a;
+    if (poll && a.ok && arrival) {
+      const auto event = Object().str("type", "messagesUnread").num("total", total).raw("chats", chats).text();
+      if (matchActive && matchActive()) inbox_.deferred = event;
+      else push(event);
+    }
+    done(a, wait);
+  };
+  // Automatic checks never re-open a store the player already refused.
+  if (poll && platform_.storeRefused(site_ + "/" + slug_) && (access_.empty() || now >= accessUntil_))
+    return finish(busy, 0);
+  siteRequest(std::move(request), false, std::move(finish));
+}
+
 bool Host::Feed::first(const std::string& id) {
   if (id.empty() || std::find(heard.begin(), heard.end(), id) != heard.end()) return false;
   heard.push_back(id);
@@ -303,6 +529,7 @@ bool Host::Feed::first(const std::string& id) {
   return true;
 }
 void Host::stopFeeds() {
+  stopMessages();
   ++feedGeneration_;
   for (const auto& entry : feeds_) loop_.cancel(entry.second.timer);
   feeds_.clear();

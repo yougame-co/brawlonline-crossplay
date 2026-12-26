@@ -37,6 +37,8 @@ public:
   void matchOver() { replays_.matchOver(); }
   void archive(std::string packet, int attempt = 0);
   bool replayResult(const std::string& bytes);
+  void checkMessages(); // session pump, loop thread
+  std::function<bool()> matchActive;
   std::function<int64_t()> playing;  // currently playing match connection, if any
   std::function<void(bool)> newer;  // the site said whether a newer version of this copy is out
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): tickets say so, so production can refuse the seat
@@ -84,6 +86,18 @@ private:
   };
   std::map<std::string, Feed> feeds_;
   uint64_t feedGeneration_ = 0;
+  struct Inbox {
+    int64_t next = 0;
+    int failures = 0;
+    bool pending = false, baseline = false, watching = false;
+    uint64_t watch = 0;
+    Answer last;
+    std::string deferred;
+    std::map<std::string, int64_t> latest;
+  } inbox_;
+  uint64_t inboxGeneration_ = 0;
+  void stopMessages() { ++inboxGeneration_; inbox_ = {}; }
+  void unreadMessages(HttpRequest request, SiteDone done, bool poll);
   void stopFeeds();
   void follow(const std::string& call, const json::Value& page, bool poll, int retry);
   bool stopped_ = false;
@@ -94,6 +108,8 @@ private:
   bool retrySave(const std::string& stored);
   void signedOut();
   bool watching_ = false, loaded_ = false;
+  std::string damaged_, replaceDamaged_;  // fingerprints only, never sent to the game
+  bool unread_ = false;  // the last read of the saved sign-in failed
   int64_t deviceUntil_ = 0;  // -1: this run only
   std::string stale_, owner_;
   void watchStore();
@@ -101,7 +117,7 @@ private:
   void forget();
   json::Value kept();
   bool adopt();
-  void signIn(Answered done);
+  void signIn(Answered done, bool replaceDamaged);
   void startSignIn(Answered done);
   void poll();
   void signOut(Answered done);

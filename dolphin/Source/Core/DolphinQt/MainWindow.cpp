@@ -309,6 +309,9 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
                        const std::string& movie_path)
     : QMainWindow(nullptr), m_system(system)
 {
+  // A launcher or card supplies a boot target. Close on a player's Stop or window close,
+  // not on the launcher DOL handing off to the disc or an internal game switch.
+  m_close_with_game = boot_parameters != nullptr;
   setWindowTitle(QStringLiteral("Brawl Online"));
   setWindowIcon(Resources::GetAppIcon());
   setUnifiedTitleAndToolBarOnMac(true);
@@ -599,8 +602,8 @@ void MainWindow::InitControllers()
   Wiimote::LoadConfig();
   Wiimote::GetConfig()->SaveConfig();
 
+  // Leave GCPadNew.ini untouched. Pad also recognizes old automatic startup saves.
   Pad::LoadConfig();
-  Pad::GetConfig()->SaveConfig();
 
   Pad::LoadGBAConfig();
   Pad::GetGBAConfig()->SaveConfig();
@@ -1629,7 +1632,8 @@ static void LogStopReason(Core::System& system, std::string_view why)
 void MainWindow::RequestStopFor(std::string_view why, bool ask)
 {
   LogStopReason(m_system, why);
-  RequestStop(ask);
+  if (RequestStop(ask) && ask && m_close_with_game)
+    m_exit_requested = true;
 }
 
 void MainWindow::ForceStopFor(std::string_view why)
@@ -1640,9 +1644,7 @@ void MainWindow::ForceStopFor(std::string_view why)
 
 void MainWindow::OnRenderWidgetClosed()
 {
-  // The launcher's playback Dolphin (`-i`: replays and spectating) has nothing to offer once its
-  // game window is closed: Dolphin closes with it, as the user expects of a replay window.
-  if (Gprb::Replay::Playback::Following())
+  if (m_close_with_game || Gprb::Replay::Playback::Following())
     m_exit_requested = true;
   ForceStopFor("the game window was closed");
 }
@@ -2486,7 +2488,7 @@ bool MainWindow::eventFilter(QObject* object, QEvent* event)
   {
     LogStopReason(m_system, object == this ? "the main window was closed" :
                                              "the game window was closed");
-    if (RequestStop(true) && object == this)
+    if (RequestStop(true) && (object == this || m_close_with_game))
       m_exit_requested = true;
 
     static_cast<QCloseEvent*>(event)->ignore();

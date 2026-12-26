@@ -2015,7 +2015,7 @@ int omc_peer(const omc_session* s, omc_peer_info* p) {
 }
 
 /* 8 was SKIP without its end frame, in test builds only. Never offer, read or reuse it. */
-enum { FEAT_NO_PAUSE = 4, FEAT_STAGE_HAZARDS = 16, FEAT_SKIP = 32 };
+enum { FEAT_NO_PAUSE = 4, FEAT_STAGE_HAZARDS = 16, FEAT_SKIP = 32, FEAT_PAD_LAYOUTS = 64 };
 
 int omc_offer_no_pause(omc_session* s) {
   if (!s || s->state != S_HELLO || s->ctl_out) return 1;
@@ -2035,6 +2035,16 @@ int omc_offer_stage_hazards(omc_session* s) {
 
 int omc_stage_hazards(const omc_session* s) {
   return s && s->has_peer && (s->features & s->peer_features & FEAT_STAGE_HAZARDS);
+}
+
+int omc_offer_pad_layouts(omc_session* s) {
+  if (!s || s->state != S_HELLO || s->ctl_out) return 1;
+  s->features |= FEAT_PAD_LAYOUTS;
+  return 0;
+}
+
+int omc_pad_layouts(const omc_session* s) {
+  return s && s->has_peer && (s->features & s->peer_features & FEAT_PAD_LAYOUTS);
 }
 
 void omc_session_from_queue(omc_session* s) { s->from_queue = 1; }

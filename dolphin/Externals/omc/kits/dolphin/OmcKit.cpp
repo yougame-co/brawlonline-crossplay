@@ -1044,6 +1044,8 @@ public:
     h.event = [](void* ctx, const omc_event_v4* event) {
       TheKit& k = *static_cast<TheKit*>(ctx);
       k.group_picks.Receive(*event);
+      if (event->type == OMC_CONNECTED)
+        P(ctx)->ConnectedGroup(k.GroupState());
 #if OMC_KIT_BRAWL_ONLINE && defined(NOTICE_LOG_FMT)
       if (event->type == OMC_START && P(ctx)->GameOwnsSetup())
         k.LogGame(true);
@@ -1141,6 +1143,7 @@ public:
     ReleaseGroup();
     if (drv)
       omc_drv_free(drv), drv = nullptr;
+    detail::pad_match_locked = false;
     profile.reset();
     menu_ended = false;
     menu_end_reason.clear();
@@ -2365,6 +2368,7 @@ void Detach()
     std::lock_guard guard(detail::event_lock);
     detail::game = {};
     detail::link_status = {};
+    detail::pad_match_locked = false;
     detail::owner = {};
   }
   k.ClearOverrides();

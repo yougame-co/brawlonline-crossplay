@@ -67,6 +67,9 @@ bool roomCode(const std::string& s) { return chars(s, 6, 12, "abcdefghijklmnopqr
 V parse(const std::string& s) { auto v = json::parseLoose(s); return v ? std::move(*v) : V{}; }
 std::string uploadUrl(const V& v, const std::string& room, const std::string& site) {
   const auto url = v.str("url").value_or(""), ticket = v.str("ticket").value_or("");
+#ifdef YOUGAME_DEV_SITE
+  return {};
+#endif
   if (v.str("record") != "/record/" + room || ticket.empty() || ticket.size() > 8192) return {};
   const size_t start = url.rfind("wss://", 0) == 0 ? 6 : url.rfind("https://", 0) == 0 ? 8 : 0;
   if (!start || url.find_first_of("\r\n\t\\") != std::string::npos || url.find('\0') != std::string::npos) return {};
@@ -483,6 +486,9 @@ void Replays::importResults() {
   later(saved ? 1 : 2000, [this] { importResults(); });
 }
 void Replays::begin(int retry) {
+#ifdef YOUGAME_DEV_SITE
+  return; // no replays go to or come from a site on this computer
+#endif
   const auto config = parse(platform_.nativeConfig());
   const auto fallback = config.get("replays") ? cleanReplaysOpt(*config.get("replays")) : std::nullopt;
   HttpRequest r; r.url = site_ + "/oauth/game-client?game=" + encoded(slug_); r.cancelled = cancelled_;

@@ -52,7 +52,10 @@ int main() {
     CHECK(store.secrets[key].find("fixture") != std::string::npos);
     CHECK(store.secrets[key+"/launcher"].find(sha256Hex("fixture")) != std::string::npos);
     store.failSave = false;
-    clock.pass(2500);
+    const int refused = store.reads;
+    clock.pass(60000);
+    CHECK(store.reads == refused);
+    running.line(hello);
     CHECK(store.secrets[key+"/launcher"].find(sha256Hex("next")) != std::string::npos);
     auto expected = dump(*vector->get("session"));
     expected.replace(expected.find("fixture"),7,"next");
@@ -74,6 +77,7 @@ int main() {
     second.line(R"(yg {"id":2,"type":"replayList"})");
     clock.pass(500);
     retry.failSave = false;
+    clock.pass(60000);
     second.line(R"(yg {"id":3,"type":"signOut"})");
     clock.pass(500);
     CHECK(!retry.asked.empty() && retry.asked.back().body.find("token=next") != std::string::npos);
@@ -152,6 +156,90 @@ int main() {
     host.line(HELLO);
     CHECK(has("\"signedIn\":true") && has(R"("id":"u-42","name":"Ada")"));
 
+    // A launcher can sign in while the device page is open. A refused read must not replace its record.
+    {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      Host game(clock, other, true, [](const auto&) {});
+      game.line(HELLO);
+      game.line(R"(yg {"id":2,"type":"signIn"})");
+      const auto saved = other.secrets[slot] = R"({"refresh":"other","id":"u-7"})";
+      other.unread = true;
+      const int before = other.reads;
+      clock.pass(16000);
+      CHECK(other.reads == before + 1 && !other.saves);
+      CHECK(other.asked.size() >= 4 && other.secrets[slot] == saved);
+      game.end();
+    }
+
+    // Opening a page after a refused read must not make the account look empty.
+    {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      other.unread = true;
+      std::string events;
+      Host game(clock, other, true, [&](const auto& line) { events += line; });
+      game.line(HELLO);
+      game.line(R"(yg {"id":2,"type":"signIn"})");
+      CHECK(other.opened.size() == 1);
+      events.clear();
+      game.line(HELLO);
+      CHECK(events.find(R"("storeUnread":true)") != std::string::npos && other.reads == 1);
+      CHECK(!other.saves);
+      game.end();
+    }
+
+    // Once the slot opens, a refused write never leads to another device save.
+    {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      other.failSave = true;
+      std::string events;
+      Host game(clock, other, true, [&](const auto& line) { events += line; });
+      game.line(HELLO);
+      game.line(R"(yg {"id":2,"type":"signIn"})");
+      clock.pass(80000);
+      CHECK(other.saves == 1 && other.secrets[slot].empty());
+      game.line(HELLO);
+      CHECK(events.find(R"("signedIn":true)") != std::string::npos && other.saves == 1);
+      game.end();
+    }
+
+    // Only the player's explicit approval can replace the same damaged record.
+    for (int change = 0; change < 4; ++change) {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      other.secrets[slot] = "incomplete";
+      std::string events;
+      Host game(clock, other, true, [&](const auto& line) { events += line; });
+      game.line(HELLO);
+      CHECK(events.find(R"("storeDamaged":true)") != std::string::npos);
+      game.line(R"(yg {"id":2,"type":"signIn"})");
+      CHECK(events.find("damaged_sign_in") != std::string::npos && other.opened.empty() && !other.saves);
+      game.line(R"(yg {"id":3,"type":"signIn","replaceDamaged":true})");
+      CHECK(other.opened.size() == 1 && !other.saves);
+      if (change == 1) other.secrets[slot] = "different";
+      if (change == 2) other.secrets[slot] = site.secrets[slot];
+      if (change == 3) other.unread = true;
+      const auto before = other.secrets[slot];
+      clock.pass(16000);
+      if (change) CHECK(other.secrets[slot] == before && !other.saves);
+      else {
+        CHECK(other.secrets[slot].find("u-42") != std::string::npos);
+        game.end();
+        Host next(clock, other, true, [&](const auto& line) { events = line; });
+        next.line(HELLO);
+        CHECK(events.find(R"("signedIn":true)") != std::string::npos);
+        next.end();
+        continue;
+      }
+      game.end();
+    }
+
     // A longer hold cannot discard approval or overwrite a concurrent sign-in.
     for (bool timeout : {false, true}) {
       Clock clock;
@@ -169,6 +257,28 @@ int main() {
       game.line(HELLO);
       CHECK(events.find("u-42") != std::string::npos && events.find("signInFailed") == std::string::npos);
       CHECK(timeout ? other.secrets[slot].empty() : other.secrets[slot].find("other") != std::string::npos);
+      game.end();
+    }
+
+    {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      other.replies["/api/native/builds/by-file"] = reply(200, R"({"build_id":"main"})");
+      other.secrets[slot] = site.secrets[slot];
+      const std::string player = "https://staging.yougame.co/player/smash/toy@0/42";
+      other.secrets[player] = "incomplete";
+      std::string events;
+      Host game(clock, other, true, [&](const auto& line) { events = line; });
+      game.line(HELLO);
+      game.line(SEAT);
+      CHECK(events.find("damaged_player_key") != std::string::npos);
+      game.line(R"(yg {"id":3,"type":"repairPlayerKey","profile":"toy@0","seat":0})");
+      CHECK(other.secrets[player] == "incomplete" && events.find("badRequest") != std::string::npos);
+      game.line(R"(yg {"id":4,"type":"repairPlayerKey","profile":"toy@0","seat":0,"confirmed":true})");
+      CHECK(events.find(R"("ok":true)") != std::string::npos && other.secrets[player].size() == 64);
+      game.line(SEAT);
+      CHECK(events.find("delegation") != std::string::npos);
       game.end();
     }
 
@@ -388,6 +498,16 @@ int main() {
     one.line(HELLO);
     two.line(HELLO);
     site.replies["/oauth/token#refresh"] = reply(200, R"({"access_token":"a2","refresh_token":"r2","expires_in":3600})");
+    // A failed reread during refresh must keep both the stored and in-memory session for retry.
+    site.unread = true;
+    said.clear();
+    one.line(TICKET);
+    CHECK(has(R"("code":"busy")") && !has("signedOut") && kept == KEPT);
+    const auto denied = site.reads;
+    for (int i = 0; i < 10; ++i) one.line(TICKET);
+    CHECK(site.reads == denied && has(STORE_UNREAD) && !has("signedOut"));
+    site.unread = false;
+    loop.pass(60000);
     one.line(TICKET);
     site.replies["/oauth/token#refresh"] = reply(200, R"({"access_token":"a3","refresh_token":"r3","expires_in":3600})");
     size_t from = site.asked.size();

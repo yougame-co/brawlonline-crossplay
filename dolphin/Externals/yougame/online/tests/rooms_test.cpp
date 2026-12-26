@@ -344,7 +344,7 @@ void brokerTests() {
     assert(!f.ask("netOpen", value(Object().str("ticket", t).text())).ok);
   }
   for (const auto &url :
-       {"ws://rooms.yougame.co", "http://rooms.yougame.co", "wss://other.invalid",
+       {"ws://rooms.yougame.co", "http://rooms.yougame.co", "wss://other.invalid", "ws://127.0.0.1:3241", "http://127.0.0.1:3221",
         "wss://rooms.yougame.co.evil.invalid", "wss://user@rooms.yougame.co", "wss://rooms.yougame.co:0"}) {
     Fixture invalid;
     const auto t = invalid.remember("alice", false, "{}", url);

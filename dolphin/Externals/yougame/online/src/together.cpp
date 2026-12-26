@@ -364,6 +364,9 @@ struct Together::State : std::enable_shared_from_this<State> {
       if (n == 1) match.clear();
     }
     if (id.empty()) return;
+#ifdef YOUGAME_DEV_SITE
+    return; // needs an account
+#endif
     if (barred(s, id) || s.next || (s.current && !s.renew)) return;
     const auto url = str(*pass, "url");
     const std::string origin = site == "https://staging.yougame.co" ? "wss://rooms-staging.yougame.co/" : "wss://rooms.yougame.co/";

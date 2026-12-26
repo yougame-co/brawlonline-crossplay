@@ -55,6 +55,150 @@ struct Run {
   }
 };
 
+void friendLists() {
+  Run run;
+  auto& page = run.site.replies["/api/games/sumo/social"];
+  page = {200, R"({"friends":[],"incoming":[{"username":"bo"}],"outgoing":[]})"};
+  const auto reply = run.ask("friendsList");
+  assert(reply.flag("ok") == true && reply.get("result")->get("incoming")->array.front().str("username") == "bo");
+  assert(run.site.asked.back().url == base + "/api/games/sumo/social?part=friends");
+  for (auto bad : {"{}", R"({"friends":false})", R"({"friends":[],"incoming":{}})"}) {
+    page = {200, bad};
+    assert(run.ask("friendsList").str("code") == "badReply");
+  }
+  page = {0, ""};
+  assert(run.ask("friendsList").str("code") == "unreachable");
+  page = {429, R"({"retryAfter":17})"};
+  assert(run.ask("friendsList").integer("retryAfter", 1, 30) == 17);
+}
+
+void friendActions() {
+  Run run;
+  const auto before = run.site.asked.size();
+  assert(run.ask("friendAction", R"({"action":"add","username":"bo"})").str("code") == "not_approved");
+  assert(run.ask("friendAction", R"({"action":"remove","approved":true,"username":"bo"})").str("code") == "on_yougame");
+  assert(run.ask("friendAction", R"({"action":"accept","approved":true,"username":"a/b"})").str("code") == "bad_request");
+  assert(run.site.asked.size() == before);
+  auto& page = run.site.replies["/api/friends"];
+  const auto add = R"({"action":"add","username":"@Bo","approved":true,"other":1})";
+  page = {200, R"({"state":"requested"})"};
+  assert(run.ask("friendAction", add).get("result")->str("state") == "requested");
+  assert(run.site.asked.back().method == "POST" && run.site.asked.back().body ==
+         R"({"username":"bo","action":"request","approved":true})");
+  page = {200, R"({"state":"friends"})"};
+  assert(run.ask("friendAction", R"({"action":"accept","username":"bo","approved":true})").flag("ok") == true);
+  assert(run.site.asked.back().body == R"({"username":"bo","action":"accept","approved":true})");
+  page = {403, R"({"error":"You can’t add this player."})"};
+  assert(run.ask("friendAction", add).str("code") == "blocked");
+  page = {403, R"({"error":"Privacy settings"})"};
+  assert(run.ask("friendAction", add).str("code") == "private");
+  page = {409, R"({"error":"No request to accept."})"};
+  assert(run.ask("friendAction", add).str("code") == "no_request");
+}
+
+void sendInvites() {
+  Run run;
+  auto& page = run.site.replies["/api/multiplayer/invite"];
+  const auto lobby = json::parse(card)->str("code").value();
+  const auto args = Object().str("username", "bo").str("mode", "race").str("room", lobby).flag("move", true).text();
+  page = {200, Object().str("code", lobby).str("url", "discard").raw("to", R"({"username":"bo","extra":true})").text()};
+  const auto reply = run.ask("invitesSend", args);
+  assert(reply.flag("ok") == true && reply.get("result")->str("room") == lobby);
+  assert(!reply.get("result")->get("url") && !reply.get("result")->get("to")->get("extra"));
+  const auto& r = run.site.asked.back();
+  assert(r.method == "POST" && r.url == base + "/api/multiplayer/invite");
+  assert(r.body == Object().str("slug", "sumo").str("username", "bo").str("mode", "race").str("code", lobby).text());
+  assert(run.ask("invitesSend", R"({"username":"bo"})").flag("ok") == true);
+  assert(run.site.asked.back().body == R"({"slug":"sumo","username":"bo"})");
+  const auto before = run.site.asked.size();
+  assert(run.ask("invitesSend", R"({"username":"bo","room":"?"})").str("code") == "bad_request");
+  assert(run.ask("invitesSend", "{}").str("code") == "bad_request" && run.site.asked.size() == before);
+  page = {403, R"({"code":"friends_only"})"};
+  assert(run.ask("invitesSend", args).str("code") == "not_friends");
+  page = {403, R"({"error":"You can’t invite this player."})"};
+  assert(run.ask("invitesSend", args).str("code") == "blocked");
+  page = {409, R"({"code":"orca_channel"})"};
+  assert(run.ask("invitesSend", args).str("code") == "orca_channel");
+}
+
+void messages() {
+  Run run;
+  const std::string path = "/api/chats/bo/messages";
+  const auto who = R"({"username":"bo"})";
+  auto& page = run.site.replies[path];
+  run.site.replies["/api/chats/unread"] = {200, R"({"total":0,"chats":[]})"};
+  assert(run.ask("messagesUnread").flag("ok") == true);
+  page = {200, R"([{"id":"a","from":"bo","text":"","at":"now"}])"};
+  const auto reply = run.ask("messagesRead", who);
+  assert(reply.flag("ok") == true && reply.get("result")->get("messages")->array.size() == 1);
+  assert(run.site.asked.back().url == base + path + "?limit=51&peek=1");
+  assert(run.ask("messagesRead", R"({"username":"bo","before":"2026-12-10T12:00:00Z"})").flag("ok") == true);
+  assert(run.site.asked.back().url == base + path + "?limit=51&peek=1&before=2026-12-10T12%3A00%3A00Z");
+  assert(run.ask("messagesRead", R"({"username":"bo","opened":true})").flag("ok") == true);
+  assert(run.site.asked.back().url == base + path + "?limit=51");
+  std::string rows;
+  for (int i = 0; i < 51; ++i) {
+    if (i) rows += ",";
+    rows += Object().str("id", std::to_string(i)).str("from", "bo").str("text", "")
+                    .str("at", "2026-12-10T12:00:" + std::to_string(100+i).substr(1) + "Z").text();
+    if (i < 49) continue;
+    page = {200, "[" + rows + "]"};
+    const auto answer = run.ask("messagesRead", who);
+    const auto& result = *answer.get("result");
+    const auto& messages = result.get("messages")->array;
+    assert(messages.size() == 50 && messages.front().str("id") == std::to_string(i-49));
+    assert(messages.back().str("id") == std::to_string(i));
+    if (i == 49) assert(result.get("older")->type == V::Type::Null);
+    else assert(result.str("older") == "2026-12-10T12:00:01Z");
+  }
+  page = {200, R"({"messages":[]})"};
+  assert(run.ask("messagesRead", who).str("code") == "badReply");
+  const auto before = run.site.asked.size();
+  assert(run.ask("messagesRead", R"({"username":"x/y"})").str("code") == "bad_request");
+  assert(run.ask("messagesSend", who).str("code") == "empty_message" && run.site.asked.size() == before);
+  const std::string value(37, 'x');
+  const auto send = Object().str("username", "bo").str("text", value).text();
+  page = {200, Object().str("id", "m").str("at", "now").str("text", value).text()};
+  const auto saved = run.site.secrets;
+  const auto sent = run.ask("messagesSend", send);
+  assert(sent.flag("ok") == true && dump(sent).find(value) == std::string::npos);
+  const auto& r = run.site.asked.back();
+  assert(r.method == "POST" && r.url == base + path && r.body == Object().str("text", value).text());
+  page = {400, Object().str("error", value).str("code", value).text()};
+  const auto rejected = run.ask("messagesSend", send);
+  assert(rejected.str("code") == "filtered" && dump(rejected).find(value) == std::string::npos);
+  page = {403, R"({"error":"Add @bo as a friend to message them."})"};
+  assert(run.ask("messagesSend", send).str("code") == "not_friends");
+  page = {403, R"({"error":"You can’t message this player."})"};
+  assert(run.ask("messagesSend", send).str("code") == "blocked");
+  page = {403, R"({"error":"Sign in to YouGame again from this game to let it use your messages."})"};
+  assert(run.ask("messagesRead", who).str("code") == "sign_in_again");
+  run.site.replies["/api/games/sumo/social"] = {200, R"({"friends":[]})"};
+  assert(run.ask("friendsList").flag("ok") == true && run.site.secrets == saved);
+}
+
+void heartbeat() {
+  Run run;
+  auto& page = run.site.replies["/api/presence"];
+  const auto args = Object().str("session", cup).str("status", "ignored").text();
+  page = {200, R"({"playing":0,"points_today":10})"};
+  const auto reply = run.ask("presenceHeartbeat", args);
+  assert(reply.flag("ok") == true && dump(*reply.get("result")) == R"({"playing":0})");
+  const auto& r = run.site.asked.back();
+  assert(r.method == "POST" && r.url == base + "/api/presence");
+  assert(r.body == Object().str("slug", "sumo").str("session", cup).text());
+  assert(run.ask("presenceHeartbeat", Object().str("session", cup).flag("end", true).text()).flag("ok") == true);
+  assert(run.site.asked.back().body == Object().str("slug", "sumo").str("session", cup).flag("end", true).text());
+  const auto before = run.site.asked.size();
+  assert(run.ask("presenceHeartbeat", "{}").str("code") == "bad_request" && run.site.asked.size() == before);
+  page = {200, R"({"error":"Session identity mismatch"})"};
+  assert(run.ask("presenceHeartbeat", args).str("code") == "session_changed");
+  page = {429, R"({"retryAfter":30})"};
+  assert(run.ask("presenceHeartbeat", args).str("code") == "limit");
+  Run guest(false);
+  assert(guest.ask("presenceHeartbeat", args).str("code") == "signedOut");
+}
+
 void calls(bool compare) {
   Run run;
   const auto check = [&](std::string type, std::string fields, std::string method, std::string path,
@@ -191,6 +335,146 @@ void decideOnce() {
   run.site.slow = run.site.holdPatch = false;
   assert(run.ask("invitesDecline", invite).flag("ok") == true);
 }
+void unreadFeed() {
+  const std::string path = "/api/chats/unread";
+  auto checks = [&](const Run& run) {
+    int n = 0;
+    for (const auto& request : run.site.asked) if (request.url == base + path) ++n;
+    return n;
+  };
+  auto page = [](int count, int minute) {
+    const auto row = Object().str("from", "bo").num("unread", count).str("text", "excluded")
+                             .str("at", "2026-12-10T12:0" + std::to_string(minute) + ":00Z").text();
+    return HttpReply{200, Object().num("total", count).raw("chats", count ? "[" + row + "]" : "[]").text()};
+  };
+  Run run;
+  bool playing = false;
+  run.host.matchActive = [&] { return playing; };
+  auto step = [&](int ms) { run.loop.pass(ms); run.host.checkMessages(); };
+  auto& reply = run.site.replies[path];
+  reply = page(2, 1);
+  step(180000);
+  assert(checks(run) == 0);
+  assert(run.ask("messagesUnread").flag("ok") == true && dump(run.reply).find("excluded") == std::string::npos);
+  for (int i = 0; i < 10; ++i) assert(run.ask("messagesUnread").flag("ok") == true);
+  step(60000); // the fixture's random byte adds another 1800 ms
+  assert(checks(run) == 1 && run.events.empty());
+  step(2000);
+  assert(checks(run) == 2 && run.events.empty());
+  reply = page(1, 1); // read elsewhere
+  step(62000);
+  assert(checks(run) == 3 && run.events.empty());
+  playing = true;
+  reply = page(1, 2); // same count, newer message
+  step(62000); step(180000);
+  assert(checks(run) == 3 && run.events.empty());
+  playing = false;
+  step(0); step(0);
+  assert(checks(run) == 4 && run.events.size() == 1);
+  const auto& event = run.events.front();
+  assert(event.str("type") == "messagesUnread" && event.integer("total", 0, 10) == 1);
+  assert(event.get("chats")->array[0].str("from") == "bo" && dump(event).find("excluded") == std::string::npos);
+  reply = {503, "{}", 180};
+  step(62000); step(180000);
+  assert(checks(run) == 5 && run.ask("messagesUnread").str("code") == "busy");
+  reply = {500, "{}"};
+  step(2000); step(240000);
+  assert(checks(run) == 6);
+  reply = page(1, 2);
+  step(2000);
+  assert(checks(run) == 7 && run.events.size() == 1);
+  reply = page(0, 0);
+  step(62000);
+  assert(run.events.size() == 1);
+  reply = page(1, 3);
+  run.site.slow = true;
+  step(62000); step(62000);
+  assert(checks(run) == 9 && run.site.later.size() == 1);
+  playing = true;
+  run.site.answer();
+  run.site.slow = false;
+  assert(run.events.size() == 1);
+  playing = false;
+  step(0); step(0);
+  assert(run.events.size() == 2 && checks(run) == 9);
+  reply = {403, R"({"code":"sign_in_again"})"};
+  step(62000); step(360000);
+  assert(checks(run) == 10 && run.events.size() == 2);
+  assert(run.ask("messagesUnread").str("code") == "sign_in_again" && checks(run) == 10);
+
+  // A launcher in a separate process pauses when starting the game. Its own pending
+  // reply still arrives, and an automatic read already on the wire cannot push.
+  Run launcher;
+  auto& inbox = launcher.site.replies[path];
+  auto tick = [&](int ms) { launcher.loop.pass(ms); launcher.host.checkMessages(); };
+  auto pause = [&] {
+    const auto ack = launcher.ask("messagesUnread", R"({"watch":false})");
+    assert(ack.flag("ok") == true && ack.get("result")->flag("watch") == false);
+  };
+  inbox = page(1, 1);
+  launcher.site.slow = true;
+  launcher.ask("messagesUnread");
+  pause();
+  launcher.site.answer();
+  launcher.site.slow = false;
+  assert(launcher.reply.get("result")->integer("total", 0, 10) == 1);
+  tick(180000);
+  assert(checks(launcher) == 1 && launcher.events.empty());
+  inbox = page(2, 2);
+  assert(launcher.ask("messagesUnread", R"({"watch":true})").flag("ok") == true);
+  assert(checks(launcher) == 2 && launcher.events.empty());
+  launcher.site.slow = true;
+  inbox = page(3, 3);
+  tick(62000);
+  pause();
+  launcher.site.answer();
+  launcher.site.slow = false;
+  assert(checks(launcher) == 3 && launcher.events.empty());
+  assert(launcher.ask("messagesUnread").flag("ok") == true);
+  inbox = page(4, 4);
+  tick(60000);
+  assert(checks(launcher) == 3);
+  tick(2000);
+  assert(checks(launcher) == 4 && launcher.events.empty());
+  inbox = page(5, 5);
+  tick(62000);
+  assert(checks(launcher) == 5 && launcher.events.size() == 1);
+
+  Run loading;
+  loading.host.matchActive = [&] { return playing; };
+  loading.site.replies[path] = page(1, 1);
+  playing = true;
+  assert(loading.ask("messagesUnread").str("code") == "busy");
+  loading.loop.pass(185000);
+  loading.host.checkMessages();
+  assert(checks(loading) == 0);
+  playing = false;
+  loading.host.checkMessages();
+  assert(checks(loading) == 1 && loading.events.empty());
+  loading.site.replies[path] = {401, "{}"};
+  loading.loop.pass(62000);
+  loading.host.checkMessages();
+  assert(checks(loading) == 2);
+  loading.loop.pass(60000);
+  loading.host.checkMessages();
+  assert(checks(loading) == 2);
+
+  for (int stop = 0; stop < 4; ++stop) {
+    Run other;
+    other.site.replies[path] = page(0, 0);
+    assert(other.ask("messagesUnread").flag("ok") == true);
+    if (stop == 0) assert(other.ask("signOut").flag("ok") == true);
+    if (stop == 1) other.host.end();
+    if (stop == 2) other.host.appStarted();
+    if (stop == 3) {
+      other.site.replies["/api/chats/bo/messages"] = reply;
+      assert(other.ask("messagesRead", R"({"username":"bo"})").str("code") == "sign_in_again");
+    }
+    other.loop.pass(300000);
+    other.host.checkMessages();
+    assert(checks(other) == 1);
+  }
+}
 void burst() {
   Run run;
   auto& chat = run.site.replies["/api/games/sumo/chat"];
@@ -289,6 +573,12 @@ void feeds() {
 }
 int main(int argc, char**) {
   calls(argc > 1);
+  heartbeat();
+  messages();
+  unreadFeed();
+  sendInvites();
+  friendActions();
+  friendLists();
   boundedFields();
   refusals();
   rankBuild();

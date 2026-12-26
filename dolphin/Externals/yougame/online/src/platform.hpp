@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -79,8 +80,29 @@ struct ReplayJournalFile {
 };
 struct RecordRoom { std::string code; bool over = false; };
 
+inline constexpr char STORE_UNREAD[] = "Couldn't read your YouGame sign-in. Try again.";
+
 class Platform {
+  // Host and Match run on the same loop. Menu retries look just like a new press.
+  std::map<std::string, int64_t> refusedUntil_;
 public:
+  bool writeStored(const std::string& name, int64_t now, const std::string& bytes) {
+    if (saveSecret(name, bytes)) return true;
+    refusedUntil_[name] = now + 60000;
+    return false;
+  }
+  bool storeRefused(const std::string& name) const { return refusedUntil_.count(name) != 0; }
+  bool readStored(const std::string& name, int64_t now, std::string& bytes, bool background = false) {
+    const auto it = refusedUntil_.find(name);
+    if (it != refusedUntil_.end() && (background || now < it->second)) return false;
+    bytes = loadSecret(name);
+    if (secretUnread()) {
+      refusedUntil_[name] = now + 60000;
+      return false;
+    }
+    refusedUntil_.erase(name);
+    return true;
+  }
   virtual ~Platform() = default;
   virtual void http(HttpRequest request, std::function<void(HttpReply)> done) = 0;
   virtual std::unique_ptr<Ws> connect(const std::string& url, size_t maxMessageBytes, WsHandlers on) = 0;
@@ -94,6 +116,8 @@ public:
   virtual std::string random(size_t bytes) = 0;  // raw bytes
   // Sign-ins and player seeds, in the operating system's own credential store.
   virtual std::string loadSecret(const std::string& name) = 0;
+  // The last loadSecret couldn't read the store: it is locked, or the player said no. That isn't "nothing there".
+  virtual bool secretUnread() const { return false; }
   virtual bool saveSecret(const std::string& name, const std::string& value) = 0;  // empty: forget it
   // Held by one copy of the game at a time, until the last reference goes. Null: another copy has it.
   virtual std::shared_ptr<void> lock(const std::string& name) = 0;

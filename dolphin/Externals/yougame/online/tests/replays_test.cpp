@@ -114,7 +114,10 @@ struct Site : Platform {
   std::unique_ptr<Ws> connect(const std::string&, size_t, WsHandlers on) override { return std::make_unique<Socket>(std::move(on)); }
   bool openBrowser(const std::string&) override { assert(false); return false; }
   std::string random(size_t n) override { return std::string(n, 'x'); }
-  std::string loadSecret(const std::string& name) override { return secrets[name]; }
+  int storeReads = 0;
+  bool denied = false;
+  std::string loadSecret(const std::string& name) override { ++storeReads; return denied ? "" : secrets[name]; }
+  bool secretUnread() const override { return denied; }
   bool saveSecret(const std::string& name, const std::string& v) override { secrets[name] = v; return true; }
   std::map<std::string, std::weak_ptr<void>> locks;
   std::shared_ptr<void> lock(const std::string& key) override {
@@ -386,6 +389,23 @@ void localAndSession() {
   assert(integratedSite.requests("/record/") == 1 && integratedSite.requests("/oauth/token") == 1);
   for (const auto& request : integratedSite.asked) if (request.url.find("/api/multiplayer/ticket") != std::string::npos)
     assert(request.bearer == "fixture-access");
+  {
+    Clock clock;
+    Site blocked;
+    blocked.secrets = site.secrets;
+    Host game(clock, blocked, true, [](const std::string&) {});
+    game.line(R"(yg {"id":1,"type":"hello","game":"toy"})");
+    game.heard("yg " + Object().raw("result", Object().str("url", "wss://rooms-staging.yougame.co").str("ticket", token).text()).text());
+    game.line("yg " + Object().num("id", 2).str("type", "netOpen").str("ticket", token).text());
+    blocked.denied = true;
+    const int reads = blocked.storeReads;
+    game.line(R"(yg {"id":3,"type":"hello","game":"toy"})");
+    clock.pass(61000);
+    blocked.write("match.slp"); clock.pass(2000);
+    game.matchOver(); game.line(R"(yg {"id":4,"type":"netClose","conn":1})"); clock.pass(10000);
+    assert(blocked.storeReads == reads + 1 && !blocked.requests("/oauth/token") && !blocked.requests("/record/"));
+    game.end();
+  }
   integrated.line(R"(yg {"id":4,"type":"signOut"})");
   const int stoppedScans = integratedSite.scans; integratedClock.pass(10000); assert(integratedSite.scans == stoppedScans);
 }

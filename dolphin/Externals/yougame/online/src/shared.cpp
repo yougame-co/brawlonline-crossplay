@@ -329,6 +329,9 @@ void Host::sharedLive(const V& m, SiteDone done, std::string expectedCup) {
     return true;
   },[this,match,expectedCup,done](HttpReply r) {
     if (r.status != 200) return done(failure(r),r.retryAfter);
+#ifdef YOUGAME_DEV_SITE
+    return done(invalid,0);
+#endif
     const auto v = parse(r.body);
     const auto* listing = v.get("listing");
     const auto* manifest = listing ? listing->get("manifest") : nullptr;

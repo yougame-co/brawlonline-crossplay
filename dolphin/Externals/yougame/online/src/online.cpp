@@ -30,6 +30,7 @@ static char* match_getenv(const char* name) {
 #define YOUGAME_ONLINE_IMPLEMENTATION
 #include "../yougame_online.h"
 #include "agent_test.hpp"
+#include "dev_site.hpp"
 #include "host.hpp"
 #include "match.hpp"
 #include "pool.hpp"
@@ -71,8 +72,12 @@ bool roomReport(const json::Value& request) {
 }
 
 bool appSaysStaging() {
+#ifdef YOUGAME_DEV_SITE
+  return true; // never the live app
+#else
   const char* value=match_getenv("YOUGAME_STAGING");
   return value && !std::strcmp(value,"1");
+#endif
 }
 
 struct Session {
@@ -191,6 +196,7 @@ struct Session {
       if (v && v->integer("re",1,PRIVATE_ID-1)) tell(text,false);
     }, (launched && *launched) || relayUp());
     host->playing=[this] { return match ? match->playing() : 0; };
+    host->matchActive=[this] { return match && match->matchActive(); };
     host->agentTest=active.agentTest;
     if (match) match->newerVersion(false); // another game or site: not known yet
     host->newer=[this,run](bool newer) { if (match && run==hostRun) match->newerVersion(newer); };
@@ -237,6 +243,9 @@ struct Session {
     // An agent test seat not pointed at staging stays offline: no app channel or relay either, since a production
     // app would make its connections there (StagingOnly only covers this library's own).
     if (active.agentTest && !active.staging) { if (!agentRefused) agentRefused=true, logOut("YouGame online: agent test seat must use staging"); return; }
+#ifdef YOUGAME_DEV_SITE
+    guest=true; // every search is
+#endif
     if (guest) return;  // a guest search talks to the in-process host only (localLine)
     if (relayUp()) { relayed=true; return; } // the game's own client reaches the app: no client of ours
     yg_config c{};
@@ -305,6 +314,7 @@ struct Session {
       }
     }
     if (match) match->tick();
+    host->checkMessages();
     loop.after(client || relayed || apiEnabled?10:100,[this]{pump();}); // idle until a game uses the match API
   }
 };
@@ -348,7 +358,9 @@ void configureAgentSeat(Loop& loop, std::unique_ptr<Platform>& platform, MatchCo
     } else platform->log("OMC_FAULT drop-peer ignored");
   }
   // Keep the existing production guard outermost, ahead of even a simulated 503.
-  if (config.agentTest) platform=std::make_unique<StagingOnly>(std::move(platform));
+  if (config.agentTest && marked("YOUGAME_AGENT_FRESH"))
+    platform=std::make_unique<FreshAgent>(std::move(platform),match_getenv("YOUGAME_DATA"));
+  else if (config.agentTest) platform=std::make_unique<StagingOnly>(std::move(platform));
 }
 std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
   std::lock_guard lock(sessions);
@@ -362,6 +374,11 @@ std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
   if (!s->platform) return {};
   configureAgentSeat(s->loop,s->platform,s->config);
   s->platform->replayBase=replayBase;
+#ifdef YOUGAME_DEV_SITE
+  s->platform=std::make_unique<DevOnly>(std::move(s->platform));
+  s->platform->replayBase=replayBase;
+  s->platform->log("YouGame online: test build for the site on this computer, without an account");
+#endif
   // An omitted file setting inherits the app's choice without logging an override.
   s->config.staging=s->appStaging;
   s->config=s->readConfig(s->platform->nativeConfig());

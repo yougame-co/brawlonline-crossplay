@@ -29,6 +29,8 @@ struct yg_pad
 };
 inline int mock_native_calls, mock_starts, mock_updates;
 inline int yg_pads_latest(int, yg_pad*, void*) { ++mock_native_calls; return 0; }
+inline int yg_adapter_latest(unsigned char*, uint64_t*) { return -1; }
+inline int yg_adapter_rumble(const unsigned char*) { return 0; }
 struct yg_match_event
 {
   char phase[64], text[64], ticket[8192];

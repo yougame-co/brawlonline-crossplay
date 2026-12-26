@@ -67,8 +67,25 @@ Never put the access token, ID token or launcher grant in the slot. Never log th
 Lock the session key during a read, rotation, installation or deletion. The
 launcher releases it during the exchange and checks the slot again before
 installing. The game retries saving a rotated session while the old record
-remains. After device approval it retries a busy store for ten seconds and
-can keep playing with the approved session in memory for this run.
+remains. After a refused read, menu retries share a 60-second pause before
+asking the system again. A sign-in page in progress does not prove the
+slot is empty. After device approval the game retries a busy lock for up
+to ten seconds. If the store refuses a read or write, it keeps the new
+session in memory for this run. Replay uploads never retry a refused
+store on their own.
+
+A readable but damaged saved sign-in sets `storeDamaged` on hello. When a
+search reports `damaged_sign_in`, offer **Sign in again**. Only on that
+press call `yg_call("signIn", "{\"replaceDamaged\":true}", 30, cb, user)`.
+Browser approval replaces only the same damaged entry under the slot
+lock. A refused read never qualifies for replacement.
+
+For `damaged_player_key`, offer **Replace player key** for the affected
+player. Explain that the new identity cannot sign for previous matches.
+Only after confirmation call `repairPlayerKey` via `yg_call` with the same
+`profile` and zero-based `seat`, plus `confirmed: true` and, for a guest
+only, `guest: true`. Retry the seat request after success. No key passes
+through the game. A different, missing or unreadable entry cannot be replaced.
 
 - **Windows** uses a generic Credential Manager item named `YouGame:<key>`,
   persisted with `CRED_PERSIST_LOCAL_MACHINE` for the current user. The blob contains
@@ -339,7 +356,7 @@ that session and checks the site's pair id before joining. Exchange fresh keys f
 ### Direct and four-letter rooms
 
 Check YG_MATCH_GUEST_DIRECT at compile time and yg_online_guest_direct() at runtime
-before offering these searches. Use a guest configuration with a profile and fingerprint.
+before offering these searches. Guest searches need a profile and fingerprint.
 Older libraries reject unknown modes. Never send these fields through the open queue.
 
 ```c
@@ -347,6 +364,27 @@ m->find("direct", "{\"guest\":true,\"direct\":\"NAME#123\",\"connect_code\":\"ME
 m->find("create_room", "{\"guest\":true,\"room_code\":\"KFQB\"}");
 m->find("room", "{\"guest\":true,\"room\":\"YKFB\"}");
 ```
+
+These searches can also use the player's YouGame account, a room only with two players.
+`"account":"auto"` takes the account when the player is signed in, in the YouGame app or in the game. Leave out `connect_code`
+then, because the site knows the player's own code. With `"guest":true` and a `connect_code`
+beside it, a player who isn't signed in searches as a guest. Otherwise Find ends with the
+code "signedOut", and the game offers its sign-in. A signed-in search never turns into a
+guest search, and the site's reason for a refusal is in status().
+
+```c
+m->find("direct", "{\"account\":\"auto\",\"direct\":\"NAME#123\"}");
+m->find("direct", "{\"account\":\"auto\",\"guest\":true,\"direct\":\"NAME#123\",\"connect_code\":\"ME#1\"}");
+m->find("create_room", "{\"account\":\"auto\",\"guest\":true,\"room_code\":\"KFQB\"}");
+```
+
+After a match in such a room, search again with mode "room" and the long room id from
+status(), with the same account options.
+
+The code "choose_opponent_game" means that the opponent's code belongs to players of two
+games. Ask the player which one, then search again with `"opponent_game"`. The code
+"direct_sign_in" means that neither player has an account: one of them needs to sign in.
+A "friend" search in a shared pool can also answer with phase "waiting".
 
 Direct uses one to four letters, # and 1–9999, at most eight characters in all. The host
 supplies its own four-letter room_code. Read room_code to share and room to rejoin

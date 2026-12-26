@@ -22,6 +22,9 @@ namespace OmcKit::detail
 // ParseWatchArgs runs before Qt. The window registers its offline boot later,
 // possibly after SI has already asked for a pad.
 inline std::atomic<bool> watch_startup{false};
+// SI must never acquire the driver's lock. Publish the same loading/playing
+// interval as AdapterMatch from the serialized singles and group notes.
+inline std::atomic<bool> pad_match_locked{false};
 // Main thread only. A file launch can have no game paths. A shared launch
 // loses its pending request as soon as boot succeeds.
 inline bool app_watch_launch = false;
@@ -230,6 +233,7 @@ inline void DriverNote(std::string_view what, std::string_view text, bool owned,
     }
     return;
   }
+  pad_match_locked = what == "loading" || what == "playing";
   if (what == "between")
   {
     link_status.quit = Profile::Quit::None;

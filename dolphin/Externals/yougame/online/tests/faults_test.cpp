@@ -8,6 +8,11 @@ namespace {
 using Fault = MatchConfig::PeerFault;
 struct FaultSite : Site {
   FaultSite() : Site("alice") {}
+  int reads=0, writes=0, lists=0;
+  std::string loadSecret(const std::string& key) override { ++reads; return Site::loadSecret(key); }
+  bool saveSecret(const std::string& key,const std::string& bytes) override { ++writes; return Site::saveSecret(key,bytes); }
+  std::string replayDataDir(const std::string& dir) override { return dir.empty()?"user":dir; }
+  std::vector<std::string> listFiles(const std::string&,const std::string&) override { ++lists; return {"old.receipt"}; }
   Headers received;
   std::unique_ptr<Ws> connectWith(const std::string& url,size_t max,WsHandlers on,const Headers& headers) override {
     received=headers;
@@ -48,6 +53,49 @@ struct Seat {
   }
 };
 const char* rooms="wss://rooms-staging.yougame.co/game";
+void freshSeat() {
+  set("YOUGAME_DATA","");
+  const std::string key="https://staging.yougame.co/game";
+  for (const auto agent:{"","1"}) for (const auto fresh:{"","1","01"}) {
+    switches(agent,"1","","");
+    set("YOUGAME_AGENT_FRESH",fresh);
+    Seat s;
+    const bool isolated=*agent && std::string(fresh)=="1";
+    s.site.secrets[key]="saved";
+    assert(s.platform->loadSecret(key)==(isolated?"":"saved") && !s.platform->secretUnread());
+    assert(s.platform->saveSecret(key,"run") && s.platform->loadSecret(key)=="run");
+    assert(s.site.secrets[key]==(isolated?"saved":"run"));
+    assert(s.platform->saveSecret(key,"") && s.platform->loadSecret(key).empty());
+    if (!isolated) { assert(s.site.reads && s.site.writes); continue; }
+    s.site.journal["pending"]="old";
+    assert(s.platform->replayJournal("pending").text.empty());
+    assert(s.platform->replayJournal("pending").replace("run") && s.site.journal["pending"]=="old");
+    assert(s.platform->replayDataDir("user").empty() && s.platform->listFiles("user/Receipts",".receipt").empty());
+    s.config.slug="game"; s.config.staging=true; s.config.dataDir="user";
+    s.config.pool="test"; s.config.profile="toy@0"; s.config.fingerprint=std::string(64,'f');
+    std::vector<V> asked;
+    Match m(s.clock,*s.platform,s.config,[&](const std::string& line) {
+      asked.push_back(value(line.substr(line.find('{')))); return true;
+    });
+    m.find("queue",R"({"account":"auto","guest":true})"); s.clock.pump();
+    assert(asked.size()==1 && str(asked.front(),"type")=="hello");
+    auto app=Object().flag("signedIn",true).str("account","other").raw("netBroker",R"({"mode":"internet"})");
+    m.line("yg "+Object().num("re",num(asked.front(),"id")).flag("ok",true).raw("result",app.text()).text());
+    s.clock.pump(); s.clock.at+=31000; m.tick(); s.clock.pump();
+    assert(asked.size()>=2 && str(asked[1],"type")=="mpTicket");
+    assert(!s.site.reads && !s.site.writes && !s.site.lists && s.site.secrets[key]=="saved");
+    m.cancel();
+  }
+  set("YOUGAME_AGENT_FRESH","1"); set("YOUGAME_DATA","test-only");
+  Seat isolated;
+  assert(isolated.platform->replayDataDir("user")=="test-only");
+  assert(isolated.platform->listFiles("user/Receipts",".receipt").empty());
+  assert(!isolated.platform->listFiles("test-only/Receipts",".receipt").empty());
+  isolated.request("https://yougame.co/api/multiplayer/code");
+  assert(isolated.status==0 && isolated.site.requests.empty());
+  set("YOUGAME_AGENT_FRESH",""); set("YOUGAME_DATA","");
+  std::cout<<"fresh agent seat: six switch combinations, app comparison, pending files and staging guard ok\n";
+}
 void direct(Fault fault) {
   Clock clock;
   Copy a(clock,"alice",false,fault!=Fault::None,fault),b(clock,"bob");
@@ -125,6 +173,7 @@ std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop&,std::function<v
   return std::make_unique<FaultSite>();
 }
 int main() {
+  freshSeat();
   switches("","","block","1");unaffected(false);
   switches("01","true","reset","2");unaffected(false);
   for (auto bad:{"slow","slow-1","slow1234567","bad\nvalue"}) {

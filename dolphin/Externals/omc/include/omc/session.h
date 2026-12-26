@@ -216,6 +216,11 @@ int omc_no_pause(const omc_session*);
 int omc_offer_stage_hazards(omc_session*);
 int omc_stage_hazards(const omc_session*);
 
+/* OMC0 HELLO field 19, mask 64. A P+ peer can install the other player's GameCube layout.
+ * Offer before the first update. True after CONNECTED only for a mutual offer. */
+int omc_offer_pad_layouts(omc_session*);
+int omc_pad_layouts(const omc_session*);
+
 /* While choosing (before a match, and between matches): your current pick, for the other side to show as it
  * changes. Call it whenever the pick changes; the same pick again sends nothing new. Optional, skippable by
  * the other build, never binding: PROPOSAL is the pick you commit to. 0 = taken. At most 256 bytes. */

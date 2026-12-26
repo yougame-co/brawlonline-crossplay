@@ -11,8 +11,11 @@ struct Store : Platform {
   std::map<std::string, std::weak_ptr<void>> locks;
   int made = 0;
   std::string random(size_t n) override { return std::string(n, static_cast<char>(++made)); }
-  std::string loadSecret(const std::string& name) override { return kept[name]; }
-  bool saveSecret(const std::string& name, const std::string& value) override { kept[name] = value; return true; }
+  int reads = 0;
+  bool unread = false, failSave = false;
+  std::string loadSecret(const std::string& name) override { ++reads; return unread ? "" : kept[name]; }
+  bool secretUnread() const override { return unread; }
+  bool saveSecret(const std::string& name, const std::string& value) override { if (failSave) return false; kept[name] = value; return true; }
   std::shared_ptr<void> lock(const std::string& name) override {
     if (name.find('\\') != std::string::npos) return nullptr;
     if (locks[name].lock()) return nullptr;
@@ -44,6 +47,24 @@ int main() {
   CHECK(out->str("delegation") == vector->str("delegation"));
   CHECK(out->integer("notAfter", 0, INT64_MAX) == vector->integer("notAfter", 0, INT64_MAX));
   const std::string guest = *out->str("player");
+  // A fresh process cannot read this player's key. Leave it alone and try the same seat after recovery.
+  {
+    PlayerKeys retry(loop, store, "https://yougame.co", [&] { return now; });
+    const auto saved = store.kept;
+    const auto made = store.made;
+    store.unread = true;
+    retry.seat("toy", request, "", offline, done);
+    CHECK(!answer.ok && store.made == made && store.kept == saved);
+    store.unread = false;
+    loop.at += 60000;
+    store.kept.begin()->second = "incomplete";
+    retry.seat("toy", request, "", offline, done);
+    CHECK(!answer.ok && store.made == made && store.kept.begin()->second == "incomplete");
+    store.kept = saved;
+    retry.seat("toy", request, "", offline, done);
+    CHECK(answer.ok && json::parseLoose(answer.result)->str("player") == guest && store.made == made);
+  }
+  loop.at = 0;
   keys.seat("toy", request, "account-a", offline, done);
   out = json::parseLoose(answer.result); CHECK(out->str("player") != guest && !out->get("voucher"));
   const std::string account = *out->str("player");
@@ -128,5 +149,44 @@ int main() {
   CHECK(json::parseLoose(answer.result)->str("player")==out->str("player"));
   extra.object.back().second=*json::parse("8");
   CHECK(!PlayerKeys::valid(extra));
+  {
+    Store broken;
+    PlayerKeys user(loop, broken, "https://yougame.co");
+    const std::string slot = "https://yougame.co/player/toy/" + *request.str("profile") + "/account-a";
+    broken.kept[slot] = "damaged";
+    const auto confirm = *json::parse(Object().str("profile", *request.str("profile")).num("seat", 0).flag("confirmed", true).text());
+    auto repair = [&] { return user.repair("toy", "account-a", confirm); };
+    CHECK(!repair().ok);
+    user.seat("toy", request, "account-a", offline, done);
+    CHECK(answer.code == "damaged_player_key" && !broken.made);
+    CHECK(!user.repair("toy", "account-b", confirm).ok && !user.repair("toy", "account-a", request).ok);
+    auto lock = broken.lock(slot); CHECK(!repair().ok); lock.reset();
+    broken.unread = true; CHECK(!repair().ok && !broken.made);
+    broken.unread = false; loop.at += 60000;
+    broken.kept[slot] = std::string(64, 'a');
+    CHECK(!repair().ok && !broken.made && broken.kept[slot] == std::string(64, 'a'));
+    broken.kept[slot] = "other";
+    CHECK(!repair().ok && !broken.made);
+    user.seat("toy", request, "account-a", offline, done);
+    broken.failSave = true;
+    CHECK(!repair().ok && broken.kept[slot] == "other");
+    broken.failSave = false; loop.at += 60000;
+    CHECK(repair().ok && !repair().ok && broken.kept.size() == 1);
+    const auto made = broken.made;
+    PlayerKeys next(loop, broken, "https://yougame.co");
+    next.seat("toy", request, "account-a", offline, done);
+    CHECK(answer.ok && broken.made == made);
+  }
+  // No number of background replay retries may repeat a denied prompt.
+  {
+    const auto reads = store.reads;
+    store.unread = true;
+    int replies = 0;
+    for (int i = 0; i <= 10; ++i) {
+      loop.at += 61000;
+      keys.testReplay(std::string(64, 'c'), "", "", "", [&](auto result) { CHECK(result.empty()); ++replies; });
+    }
+    CHECK(replies == 11 && store.reads == reads + 1);
+  }
   std::puts("player key: ok");
 }

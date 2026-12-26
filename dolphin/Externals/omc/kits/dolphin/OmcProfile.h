@@ -253,6 +253,7 @@ public:
   // Native hands over only identity, roster and transport. The profile supplies
   // the gameplay contract without replacing the link context.
   virtual bool ConfigureGroup(omc_config_v4&, omc_callbacks_v4&) { return true; }
+  virtual void ConnectedGroup(const omc_status_v4&) {}
   // Game-owned CSS snapshot, replaced by Load's validated setup.
   virtual std::any GroupLobby(const GroupStatus&) const { return {}; }
   // Independent lock-ins in peer order. Never silently drop additional peers.

@@ -19,6 +19,8 @@
 #include "OmcKitSession.h"
 #endif
 
+#include "../../../../Externals/yougame/yougame_dolphin_adapter.h"
+
 namespace Gprb
 {
 namespace
@@ -263,6 +265,9 @@ bool InOnlineSession()
 void RegisterOnlineBackend()
 {
   Online::Session::RegisterFactory("gameplay", MakeOnlineBackend);
+  // A Brawl session is no netplay to Dolphin (Core::WantsDeterminism stays false in it), and the kit
+  // knows only the matches it found itself. A replay is no match: its watcher may plug one in.
+  YouGameAdapter::SetOwnMatch([] { return Session::InMatchSimulation() && !Session::IsPlayback(); });
   if (!s_stop_hook)
   {
     s_stop_hook = Core::AddOnStateChangedCallback([](Core::State state) {

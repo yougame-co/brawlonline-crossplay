@@ -85,7 +85,8 @@ A single ASCII digit such as `1` or `3` is a release. Orca 0.9.66–0.9.68 sends
 The value is one big-endian u32 mask (1 for input suggestions, 2 for time sync v2,
 4 for the [P+ shared-queue no-pause rule](INTEGRATE.md#brawl-p-cross-play-pause-rule),
 16 for hazards on stage 31 in `brawl-pplus@0` `1v1`,
-32 for [SKIP](#skip); 8 was an early SKIP without an end frame and stays unused).
+32 for [SKIP](#skip), 64 for playing the other player's GameCube layout in P+).
+8 was an early SKIP without an end frame and stays unused.
 Features are optional. Use only bits both peers offer in field 19 and ignore unsupported bits.
 A peer that skips this field gets baseline behavior. A sender moving to 19 alone must also
 stop negotiating from legacy field 10 alone, or the two peers can disagree on enabled features.
@@ -95,6 +96,13 @@ queue. Missing, duplicate or wrong-sized masks count as zero. In that queue only
 for friends, rooms, invites or codes, including private `1v1`. Under this rule, once a frame
 shows the game set, the quit bits are ignored on that frame and later. An earlier quit ends with
 no result. Engine release admission and the legacy OMC0 v4 opt-in are unchanged.
+
+The P+ kit sends the default layout unless both offer 64 or the other build identifies
+itself as Brawl Online (`BO <version>` in field 4), which already handles custom layouts.
+The 12-byte pick format stays the same. Match the game's controls hook before sending
+by replacing actions above 0x0E with their defaults and masking the flags with 0xF0.
+OMC1 groups cannot carry field 19. Use the default unless every other peer identifies
+itself as Brawl Online.
 
 **OMC0 HELLO field 20 is reserved for test-only: early end frame (ORCA_TEST_END_AT_FRAME).**
 Orca 0.9.79 and the two-seat driver append one big-endian u32 after any field 19

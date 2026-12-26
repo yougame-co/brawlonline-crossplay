@@ -46,6 +46,43 @@ bool PlayerKeys::valid(const json::Value& m) {
   return (!m.get("seat") || m.integer("seat", 0, 7)) && !profile.empty() && profile.size() <= 63 && std::all_of(profile.begin(), profile.end(), [](unsigned char c) { return c >= 32 && c <= 126; }) && unhex(session, publicKey, 32);
 }
 
+std::string PlayerKeys::slot(const std::string& slug, const std::string& profile, const std::string& account,
+                             const std::string& testScope, int seat) const {
+  auto name = testScope.empty() ? site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account)
+                                : site_ + "/test-replay/" + testScope;
+  if (seat) name += "/seat/" + std::to_string(seat);
+  return name;
+}
+Answer PlayerKeys::repair(const std::string& slug, const std::string& account, const json::Value& request) {
+  const auto seat = request.integer("seat", 0, 7);
+  const auto profile = request.str("profile");
+  if (request.flag("confirmed") != true || !seat || !profile || profile->empty() || profile->size() > 63)
+    return Answer::bad("badRequest", "Choose a player and confirm replacing their damaged key.");
+  const auto name = slot(slug, *profile, account, "", int(*seat));
+  const auto changed = Answer::bad("changed", "The saved player changed. Try again.");
+  const auto busy = Answer::bad("busy", "Couldn't update this player. Try again.");
+  if (damagedName_ != name || keys_.count(name)) return changed;
+  auto lockName = name;
+  std::replace(lockName.begin(), lockName.end(), '\\', '/');
+  auto held = platform_.lock(lockName);
+  if (!held) return busy;
+  std::string kept;
+  if (!platform_.readStored(name, loop_.now(), kept)) { wipe(kept); return busy; }
+  const bool same = !kept.empty() && omcSha256(kept) == damagedDigest_;
+  wipe(kept);
+  if (!same) return changed;
+  auto random = platform_.random(32);
+  if (random.size() != 32) { wipe(random); return busy; }
+  auto replacement = hex(reinterpret_cast<const uint8_t*>(random.data()), random.size());
+  wipe(random);
+  const bool saved = platform_.writeStored(name, loop_.now(), replacement);
+  wipe(replacement);
+  if (!saved) return busy;
+  damagedName_.clear();
+  damagedDigest_.clear();
+  return Answer::good("{}");
+}
+
 void PlayerKeys::load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done, bool create) {
   if (const auto it = keys_.find(name); it != keys_.end()) return done(it->second);
   std::string lockName = name;
@@ -57,11 +94,19 @@ void PlayerKeys::load(const std::string& name, std::function<void(std::shared_pt
     return;
   }
   // Read while holding the lock: a second process must adopt the seed the first just saved.
-  std::string kept = platform_.loadSecret(name);
+  if (damagedName_ == name) { damagedName_.clear(); damagedDigest_.clear(); }
+  std::string kept;
+  // Replay uploads are background work, never a reason to reopen a refused store.
+  if (!platform_.readStored(name, loop_.now(), kept, !create)) { wipe(kept); return done(nullptr); }
   uint8_t seed[32]{};
   if (!unhex(kept, seed, sizeof seed)) {
+    const bool missing = kept.empty();
+    if (!missing && create && name.rfind(site_ + "/player/", 0) == 0) {
+      damagedName_ = name;
+      damagedDigest_ = omcSha256(kept);
+    }
     wipe(kept);
-    if (!create) { crypto_wipe(seed, sizeof seed); return done(nullptr); }
+    if (!create || !missing) { crypto_wipe(seed, sizeof seed); return done(nullptr); }
     std::string random = platform_.random(sizeof seed);
     if (random.size() != sizeof seed) { wipe(random); crypto_wipe(seed, sizeof seed); return done(nullptr); }
     std::copy(random.begin(), random.end(), seed);
@@ -108,11 +153,11 @@ void PlayerKeys::seat(const std::string& slug, const json::Value& m, const std::
   const std::string profile = *m.str("profile"), session = *m.str("session");
   const auto alive = alive_;
   const auto seat = uint8_t(m.integer("seat", 0, 7).value_or(0));
-  auto name = testScope.empty() ? site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account)
-                                      : site_ + "/test-replay/" + testScope;
-  if (seat) name += "/seat/" + std::to_string(seat);
-  load(name, [this, done, profile, seat, session, alive, account, fetch, wait, test = !testScope.empty()](std::shared_ptr<Key> key) {
-    if (!key) return done(Answer::bad("unavailable", "Couldn't make a player key."));
+  const auto name = slot(slug, profile, account, testScope, seat);
+  load(name, [this, done, name, profile, seat, session, alive, account, fetch, wait, test = !testScope.empty()](std::shared_ptr<Key> key) {
+    if (!key && name == damagedName_)
+      return done(Answer::bad("damaged_player_key", "Your player key is damaged. Choose Replace player key."));
+    if (!key) return done(Answer::bad("unavailable", "Couldn't read your player key. Try again."));
     auto finished = std::make_shared<bool>(false);
     const auto finish = [this, alive, finished, session, seat, profile, key, done, test] {
       if (!*alive || *finished) return;

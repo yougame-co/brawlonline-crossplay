@@ -51,9 +51,13 @@ struct Site : Platform {
   std::unique_ptr<Ws> connect(const std::string&, size_t, WsHandlers) override { return nullptr; }
   bool openBrowser(const std::string& url) override { opened.push_back(url); return browser; }
   std::string random(size_t n) override { return std::string(n, '\x5a'); }
-  std::string loadSecret(const std::string& name) override { return secrets[name]; }
+  int reads = 0, saves = 0;
+  bool unread = false;
+  std::string loadSecret(const std::string& name) override { ++reads; return unread ? "" : secrets[name]; }
+  bool secretUnread() const override { return unread; }
   bool failSave = false;
   bool saveSecret(const std::string& name, const std::string& value) override {
+    ++saves;
     if (failSave && name.find("/launcher") == std::string::npos) return false;
     secrets[name] = value;
     return true;

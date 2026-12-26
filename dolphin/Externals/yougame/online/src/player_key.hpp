@@ -11,6 +11,8 @@ public:
   static bool valid(const json::Value& m);
   void seat(const std::string& slug, const json::Value& m, const std::string& account, Fetch fetch, Answered done,
             int64_t wait = 3000, const std::string& testScope = {});
+  // A separate player confirmation, never part of an automatic seat request.
+  Answer repair(const std::string& slug, const std::string& account, const json::Value& request);
   using CupSign = std::function<std::string(bool reader, const std::string& canonical)>;
   void cup(const std::string& slug, const std::string& profile, const std::string& account,
            const std::string& testScope, std::function<void(std::string, CupSign)> done);
@@ -20,6 +22,9 @@ public:
   void siteClock(int64_t siteSeconds) { skew_ = siteSeconds - now_(); }
 private:
   struct Key;
+  std::string damagedName_, damagedDigest_;
+  std::string slot(const std::string& slug, const std::string& profile, const std::string& account,
+                   const std::string& testScope, int seat) const;
   void load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done, bool create = true);
   void voucher(std::shared_ptr<Key> key, const std::string& profile, const std::string& account, Fetch fetch, bool again, std::function<void()> done);
   int64_t now() const { return now_() + skew_; }

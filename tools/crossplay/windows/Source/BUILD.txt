@@ -1,0 +1,22 @@
+Brawl Online 0.2.77 cross-play build for Windows x64
+
+Start with Brawl Online commit 41240e3622081c7bf3190ba360336395034ffae8
+and its usual dependencies. From the repository root, apply the supplied patch
+using its full path in place of the example filename.
+
+git apply --binary crossplay-0.2.77.patch
+
+The patch includes the 0.2.77 version stamps and YouGame library v0.1.34 with our adapter fixes.
+Use a clean build directory and Visual Studio 2026 x64 build tools.
+Run the next three commands from the repository root.
+
+cd dolphin
+cmake --preset ninja-release-x64 -DENABLE_AUTOUPDATE=OFF -DENABLE_ANALYTICS=OFF -DUSE_DISCORD_PRESENCE=OFF -DENABLE_NOGUI=OFF -DDISTRIBUTOR=brawlonline.net -DYOUGAME_GAME_SLUG=project-rollback -DYOUGAME_STAGING=ON -DYOUGAME_DEV_SITE=OFF -DOMC_KIT_YG_CLIENT=ON -DOMC_GPL=ON
+cmake --build build/release/x64 --target project-plus-dolphin dolphin-tool
+
+From the repository root with Brawl Online's game-code toolchain installed,
+run sh game-code/build.sh to produce game-code/PPOnline/PPOnline.rel.
+Use Dolphin.exe, DolphinTool.exe, yougame_online.dll, yougame-native.json and
+the matching Windows runtime, Sys and license files. The native listing uses
+project-rollback, version 0.2.77 and staging enabled. The installed Brawl Online
+launcher supplies the normal launcher and game setup.

@@ -241,6 +241,7 @@ ReplayJournalFile openReplayJournal(const std::string& dir, const std::string& k
 #ifndef YGONLINE_REPLAY_FILES_ONLY
 #include "broker-posix.hpp"
 #include "agent_test.hpp"
+#include "dev_site.hpp"
 #include "embed.hpp"
 
 extern "C" {  // libjuice's own, compiled in already
@@ -311,7 +312,11 @@ bool oneLine(const std::string& text) {
 }
 struct Url {
   std::string host, path;  // host: with its port, if any
-  bool parse(const std::string& text, const std::string& scheme) {
+  bool parse(const std::string& text, std::string scheme) {
+#ifdef YOUGAME_DEV_SITE
+    if (!devAddress(text, scheme == "wss://")) return false;
+    scheme = scheme == "wss://" ? "ws://" : "http://";
+#endif
     if (text.compare(0, scheme.size(), scheme) != 0 || !oneLine(text) || text.find_first_of(" #") != std::string::npos)
       return false;
     const size_t end = std::min(text.find_first_of("/?", scheme.size()), text.size());
@@ -329,7 +334,12 @@ const char* userAgent() {
 CURL* request(const Url& url) {
   CURL* c = curl().init();
   if (!c) return nullptr;
+#ifdef YOUGAME_DEV_SITE
+  curl().set(c, CURLOPT_URL, ("http://" + url.host + url.path).c_str());
+  curl().set(c, CURLOPT_PROXY, "");
+#else
   curl().set(c, CURLOPT_URL, ("https://" + url.host + url.path).c_str());
+#endif
   curl().set(c, CURLOPT_USERAGENT, userAgent());
   curl().set(c, CURLOPT_HTTP_VERSION, long(CURL_HTTP_VERSION_1_1));
   curl().set(c, CURLOPT_NOSIGNAL, 1L);
@@ -347,6 +357,9 @@ size_t keep(char* data, size_t, size_t size, void* to) {
 }
 HttpReply fetch(const HttpRequest& in) {
   HttpReply out;
+#ifdef YOUGAME_DEV_SITE
+  if (!in.bearer.empty()) return out;
+#endif
   Url url;
   if (!url.parse(in.url, "https://") || !oneLine(in.type) || !oneLine(in.bearer) || !headersOk(in.headers)) return out;
   CURL* c = request(url);
@@ -736,13 +749,17 @@ struct Item {
   ~Item() { CFRelease(query); }
   bool ok = false;  // never ask with no name: that would match every item of the service
 };
-std::string load(const std::string& name) {
+std::string load(const std::string& name, bool& unread) {
   Item item(name);
+  unread = true;
   if (!item.ok) return {};
   CFDictionarySetValue(item.query, kSecReturnData, kCFBooleanTrue);
   CFTypeRef found = nullptr;
-  if (SecItemCopyMatching(item.query, &found) != errSecSuccess || !found) return {};
+  const auto status = SecItemCopyMatching(item.query, &found);
+  if (status != errSecSuccess || !found) { unread = status != errSecItemNotFound; return {}; }
   const auto data = static_cast<CFDataRef>(found);
+  unread = CFDataGetLength(data) == 0;
+  if (unread) { CFRelease(found); return {}; }
   std::string value(reinterpret_cast<const char*>(CFDataGetBytePtr(data)), size_t(CFDataGetLength(data)));
   CFRelease(found);
   return value;
@@ -769,14 +786,18 @@ bool save(const std::string& name, const std::string& value) {
   return status == errSecSuccess;
 }
 #else
-std::string load(const std::string& name) {
+std::string load(const std::string& name, bool& unread) {
   const std::string path = fileFor(name, "");
-  const int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return {};
+  unread = true;
+  if (path.empty()) return {};
+  const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) { unread = errno != ENOENT; return {}; }
   char buffer[4096];
   const ssize_t n = read(fd, buffer, sizeof buffer);
+  struct stat st{};
+  unread = n <= 0 || fstat(fd, &st) != 0 || st.st_size != n;
   close(fd);
-  return n > 0 ? std::string(buffer, size_t(n)) : "";
+  return unread ? "" : std::string(buffer, size_t(n));
 }
 bool save(const std::string& name, const std::string& value) {
   const std::string path = fileFor(name, ""), fresh = path + ".new";
@@ -847,7 +868,8 @@ public:
     std::string out(bytes, '\0');
     return yglink::random_bytes(out.data(), bytes) ? out : "";
   }
-  std::string loadSecret(const std::string& name) override { return load(name); }
+  std::string loadSecret(const std::string& name) override { return load(name, unread_); }
+  bool secretUnread() const override { return unread_; }
   bool saveSecret(const std::string& name, const std::string& value) override { return save(name, value); }
   std::shared_ptr<void> lock(const std::string& name) override {
     const std::string path = fileFor(name, ".lock");
@@ -932,6 +954,7 @@ private:
   std::function<void(const std::string&)> log_;
   std::shared_ptr<yglink::embed::Engine> engine_;
   std::vector<std::weak_ptr<Socket>> sockets_;
+  bool unread_ = false;
 };
 }  // namespace
 

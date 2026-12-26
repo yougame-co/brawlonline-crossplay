@@ -27,6 +27,11 @@ int main(int argc, char** argv) {
   if (!platform) return 4;
   const auto lock = platform->lock(key);
   if (operation == "busy") return lock ? 5 : 0;
+  // Nothing saved is one answer, a store that can't be read another.
+  if (operation == "empty" || operation == "closed") {
+    if (!lock || !platform->loadSecret(key).empty()) return 10;
+    return platform->secretUnread() == (operation == "closed") ? 0 : 11;
+  }
   if (!lock || operation != "rotate") return 6;
   const auto& v = *vector->get("session");
   if (platform->loadSecret(key) != ygonline::dump(v)) return 7;

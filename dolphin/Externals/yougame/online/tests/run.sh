@@ -50,6 +50,20 @@ else
 fi
 c++ "${flags[@]}" -std=c++17 -Wall -Wextra -fPIC -fvisibility=hidden -I $N/src -I $N/.. -I $L -I $N/third_party/monocypher -I $N/third_party/omc/include \
   "${shared[@]}" "$N/src/online.cpp" "$N/tests/api_platform.cpp" "${objects[@]}" -pthread "${dl[@]}" -o "$O/$library"
+# The test build for a site on this computer. An ordinary library has neither of its addresses.
+dev=()
+for src in "$N"/src/{host,site_calls,pool,shared,receipts,rooms,together,links,player_key,match,mesh,hosted,match_link,replays,online}.cpp; do
+  obj="$O/dev_$(basename "${src%.cpp}").o"
+  c++ "${flags[@]}" -DYOUGAME_DEV_SITE -std=c++17 -Wall -Wextra -fPIC -fvisibility=hidden -I $N/src -I $N/.. -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L -c "$src" -o "$obj"
+  dev+=("$obj")
+done
+c++ "${flags[@]}" -DYOUGAME_DEV_SITE -std=c++17 -Wall -Wextra -I $N/src -I $N/.. -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L \
+  "$N/tests/dev_site_test.cpp" "${dev[@]}" "$O/json.o" "$O/mono.o" "$O/ed.o" "$O/room_relay.o" -pthread "${dl[@]}" -o "$O/dev_site"
+"$O/dev_site"
+addresses='127\.0\.0\.1:32[24]1'
+LC_ALL=C grep -aqE "$addresses" "$O/dev_site" || { echo "the test build's addresses are missing"; exit 1; }
+if LC_ALL=C grep -aqE "$addresses" "$O/$library"; then echo "an ordinary library has the test build's addresses"; exit 1; fi
+echo "dev site: absent from an ordinary library ok"
 cc "${flags[@]}" -std=c99 -Wall -Wextra -Werror -pedantic -I $N -I $N/.. "$N/tests/api_test.c" "${dl[@]}" -pthread -o "$O/api_test"
 c++ "${flags[@]}" -std=c++17 -Wall -Wextra -Werror -I $N -I $N/.. -x c++ -fsyntax-only "$N/tests/api_test.c"
 for version in 1 2 3 4; do

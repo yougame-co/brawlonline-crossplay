@@ -35,7 +35,7 @@ namespace Online
 #ifdef BRAWL_ONLINE_APP_VERSION
 constexpr char APP_VERSION[] = BRAWL_ONLINE_APP_VERSION;
 #else
-constexpr char APP_VERSION[] = "0.1.0";
+constexpr char APP_VERSION[] = "0.2.77";
 #endif
 
 // The platform this build is published for, sent as `platform` with APP_VERSION: the mm server

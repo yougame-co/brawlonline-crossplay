@@ -69,6 +69,7 @@
 #define YOUGAME_IMPLEMENTATION  // in this translation unit only
 #endif
 #include <yougame_online.h>  // OmcKit.cmake's forwarding header (it includes yougame.h)
+#include "../../../yougame/yougame_dolphin_adapter.h"
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -277,6 +278,23 @@ EmbedLine s_embed_line = nullptr;
 std::once_flag s_client_once;
 std::atomic<bool> s_client{false};
 std::mutex s_start_lock;  // Serialize the SI thread's yg_init with UI registration.
+// From loading to the match's end no emulated port may change, and none may empty while the players
+// pick (yougame_dolphin_adapter.h). Nothing holds while meeting, as OmcKit::InMatch would say: a game
+// started straight into a match meets from its first second, before its adapter is there. Takes the
+// kit's lock: never on the CPU thread.
+YouGameAdapter::Match AdapterMatch()
+{
+  switch (OmcKit::State())
+  {
+  case OmcKit::DriverState::Choosing:
+    return YouGameAdapter::Match::Picking;
+  case OmcKit::DriverState::Loading:
+  case OmcKit::DriverState::Playing:
+    return YouGameAdapter::Match::Running;
+  default:
+    return YouGameAdapter::Match::None;
+  }
+}
 enum class WatchCaps { None, Initial, Late };
 WatchCaps s_watch_caps = WatchCaps::None;
 #endif
@@ -421,6 +439,9 @@ void StartClient()
     if (app_launch && std::getenv("OMC_KIT_LOG"))
       std::fprintf(stderr, "[omc-kit] stdio relay available: %s\n",
                    config.host && config.host->relay && config.host->heard ? "yes" : "no");
+    // The app's GameCube adapter, for InputCommon/GCAdapter.cpp.
+    YouGameAdapter::UseApp<yg_adapter_latest, yg_adapter_rumble, AdapterMatch,
+                           &OmcKit::detail::pad_match_locked>();
     if (yg_init(&config) == 0)
       s_client = true;
   });

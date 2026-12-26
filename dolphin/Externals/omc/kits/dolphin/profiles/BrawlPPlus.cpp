@@ -74,7 +74,7 @@ constexpr u32 TASK_SCHEDULER_PTR = 0x805A0068;
 
 constexpr u32 GAME_GLOBAL_PTR = 0x805A00E0;
 constexpr u32 GG_MODE_MELEE = 0x08, GG_SELECT_CHARS = 0x10, GG_SELECT_STAGE = 0x14;
-constexpr u32 GG_SET_RULE = 0x1C, GG_RECORD = 0x24;
+constexpr u32 GG_SET_RULE = 0x1C, GG_RECORD = 0x24, GG_TAGS = 0x28;
 constexpr u32 RECORD_MENU = 0x810, RECORD_SCREEN = 0x28;
 constexpr u8 SCREEN_BITS = 0xC0, SCREEN_WIDE = 0xC0;
 constexpr u32 SELECT_STAGE_PICK = 0x22;
@@ -414,18 +414,50 @@ std::vector<std::pair<u32, std::string>> CodeMenuLines(const Guest& g)
   return out;
 }
 
-void WriteCodeMenu(const Guest& g, const omc_bpp0_setup& setup)
+// Offline Versus shares these settings with the menus. PPOM saves its own on online entry.
+struct OwnRules
 {
+  std::array<u8, SPECIAL_ROWS + SPECIAL_ROWS_SIZE> rule{};
+  u8 items, hazards;
+  // Duplicate labels are common. Only give a word back to the same line at the same address.
+  std::map<std::pair<u32, std::string>, std::array<u8, 4>> menu;
+  std::optional<std::array<u8, 2>> switches;
+};
+
+void WriteCodeMenu(const Guest& g, const omc_bpp0_setup& setup, std::optional<OwnRules>* own)
+{
+  const auto lines = CodeMenuLines(g);
+  if (own)
+  {
+    if (!*own || lines.empty())
+      return;
+    if (!(*own)->switches)
+    {
+      std::array<u8, 2> switches;
+      if (!g.Read(CODE_MENU + 0x08, &switches[0], 1) || !g.Read(CODE_MENU + 0x0C, &switches[1], 1))
+        return;
+      (*own)->switches = switches;
+    }
+  }
   std::map<std::string_view, std::deque<u32>> values;
   for (u32 i = 0; i < setup.n_code_menu; ++i)
     values[setup.code_menu[i].name].push_back(setup.code_menu[i].value);
-  for (const auto& [address, name] : CodeMenuLines(g))
+  for (const auto& [address, name] : lines)
   {
     const auto it = values.find(name);
     if (it == values.end() || it->second.empty())
       continue;
-    g.Set32(address + CODE_MENU_VALUE, it->second.front());
+    const u32 value = it->second.front();
     it->second.pop_front();
+    // Setup and stage creation both write. Keep the first read, including lines loaded late.
+    if (own && !(*own)->menu.contains({address, name}))
+    {
+      std::array<u8, 4> bytes;
+      if (!g.Read(address + CODE_MENU_VALUE, bytes.data(), 4))
+        continue;
+      (*own)->menu.emplace(std::make_pair(address, name), bytes);
+    }
+    g.Set32(address + CODE_MENU_VALUE, value);
   }
   // Its salty runback and results skip read each machine's own pads: off.
   g.Set8(CODE_MENU + 0x08, 1);
@@ -591,6 +623,23 @@ omc_bpp0_port SelectedPlayer(const Guest& g, u32 port)
   if (const u32 alt = g.U32(ALT_COSTUMES + port * PLAYER_SIZE); alt == 1 || alt == 2)
     costume = alt == 1 ? ALT_Z : ALT_R;
   return {character, g.U8(p + 1), 0, costume, 0xFF};
+}
+
+// VS_SETUP precedes the game filling PAD_CONFIG, which may still hold the last match.
+// Read the selected tag directly, as PPOnline's tagRecord and portValuesOf do.
+std::array<u8, 12> SelectedLayout(const Guest& g, u32 port)
+{
+  constexpr u32 TAG_INDEX = 0x18, TAG_SIZE = 0x124, TAG_NAME = 0xE0, TAG_LAYOUT = 0x14;
+  const u32 select = Global(g, GG_SELECT_CHARS), tags = Global(g, GG_TAGS);
+  u8 index;
+  if (!select || !tags || !g.Read(select + SELECT_PLAYERS + port * PLAYER_SIZE + TAG_INDEX, &index, 1) ||
+      index >= 0x78)
+    return DEFAULT_LAYOUT;
+  const u32 name = tags + index * TAG_SIZE + TAG_NAME;
+  std::array<u8, 12> layout;
+  if (!g.U16(name) || !g.Read(name + TAG_LAYOUT, layout.data(), static_cast<u32>(layout.size())))
+    return DEFAULT_LAYOUT;
+  return layout;
 }
 
 u8 LoadableCostume(const Guest& g, u8 character, u8 costume)
@@ -903,12 +952,21 @@ void PinSubstage(const Guest& g, const omc_bpp0_setup& setup, bool file_load)
 }
 
 // What the Versus setup reads: call at VS_SETUP, with StageKind as its r4.
-void WriteMatchSetup(const Guest& g, const omc_bpp0_setup& setup)
+void WriteMatchSetup(const Guest& g, const omc_bpp0_setup& setup, std::optional<OwnRules>* own)
 {
   const u32 select = Global(g, GG_SELECT_CHARS), rule = Global(g, GG_SET_RULE);
   const u32 stage = Global(g, GG_SELECT_STAGE), record = Global(g, GG_RECORD);
   if (!select || !rule || !stage || !record)
     return;
+  if (own && !*own)
+  {
+    OwnRules before;
+    if (!g.Read(rule, before.rule.data(), static_cast<u32>(before.rule.size())) ||
+        !g.Read(record + RECORD_MENU, &before.items, 1) ||
+        !g.Read(stage + SELECT_STAGE_HAZARDS, &before.hazards, 1))
+      return;
+    *own = std::move(before);
+  }
   const bool teams = setup.init_block[INIT_TEAMS] != 0;
   for (u32 i = 0; i < 4; ++i)
   {
@@ -937,7 +995,7 @@ void WriteMatchSetup(const Guest& g, const omc_bpp0_setup& setup)
   g.Write(rule + SPECIAL_ROWS, no_special.data(), SPECIAL_ROWS_SIZE);
   g.Set8(record + RECORD_MENU, setup.set_rule[0x0C]);  // item frequency (1v1: 0, none)
   g.Set8(stage + SELECT_STAGE_HAZARDS, setup.hazards_off ? 1 : 0);
-  WriteCodeMenu(g, setup);
+  WriteCodeMenu(g, setup, own);
 }
 
 void SeedMatch(const Guest& g, const omc_bpp0_setup& setup)
@@ -949,7 +1007,7 @@ void SeedMatch(const Guest& g, const omc_bpp0_setup& setup)
 }
 
 // Before the match scene loads anything: what the Versus setup made, as recorded, and the seeds.
-void WriteMatchStart(const Guest& g, const omc_bpp0_setup& setup)
+void WriteMatchStart(const Guest& g, const omc_bpp0_setup& setup, std::optional<OwnRules>* own)
 {
   const u32 match = Global(g, GG_MODE_MELEE);
   if (!match)
@@ -977,7 +1035,7 @@ void WriteMatchStart(const Guest& g, const omc_bpp0_setup& setup)
          static_cast<u8>((hazards & ~HAZARDS_OFF) | (setup.hazards_off ? HAZARDS_OFF : 0)));
   g.Write(match + MATCH_ITEM_SWITCH, setup.item_switch, sizeof(setup.item_switch));
   PinSubstage(g, setup, false);
-  WriteCodeMenu(g, setup);
+  WriteCodeMenu(g, setup, own);
   // A screen KO places the fighter from the camera, framed with the screen setting: 16:9 always.
   if (const u32 record = Global(g, GG_RECORD))
   {
@@ -2173,9 +2231,19 @@ public:
 
   void OfferQueueFeatures(omc_session* session) const override { omc_offer_no_pause(session); }
 
+  void OfferFeatures(omc_session* session) const override
+  {
+    omc_offer_pad_layouts(session);
 #if OMC_KIT_BO_STAGE_HAZARDS
-  void OfferFeatures(omc_session* session) const override { omc_offer_stage_hazards(session); }
+    omc_offer_stage_hazards(session);
 #endif
+  }
+
+  // BO already handles foreign layouts. Use the same HELLO build label as the pause rule.
+  static bool IsBrawlOnline(std::string_view build)
+  {
+    return build.starts_with("BO ") && build.size() > 3 && std::isdigit(u8(build[3]));
+  }
 
   void Connected(const omc_session* session, bool from_queue) override
   {
@@ -2183,14 +2251,20 @@ public:
     who_quit_ = Quit::None;
     quit_sent_ = 0;
     // Private Versus can also agree on 1v1. Only a shared queue runs BO's Unranked plugin.
-    no_pause_ = false;
     omc_peer_info peer{};
-    if (!from_queue || !session || omc_peer(session, &peer))
-      return;
-    // PPOM ran clientPause in Unranked even before the feature bit existed.
-    const std::string_view build = peer.build;
-    const bool bo = build.starts_with("BO ") && build.size() > 3 && std::isdigit(u8(build[3]));
-    no_pause_ = omc_no_pause(session) || bo;
+    const bool bo = session && !omc_peer(session, &peer) && peer.build && IsBrawlOnline(peer.build);
+    layouts_ = omc_pad_layouts(session) || bo;
+    no_pause_ = from_queue && (omc_no_pause(session) || bo);
+  }
+
+  void ConnectedGroup(const omc_status_v4& group) override
+  {
+    // OMC1 rejects field 19. A proposal goes to everybody, so every other build must be BO.
+    const auto count = group.roster.n_peers;
+    layouts_ = count > 1 && count <= OMC_MAX_PEERS && group.local_peer < count;
+    for (u8 i = 0; layouts_ && i < count; ++i)
+      if (i != group.local_peer)
+        layouts_ = group.peers[i].connected && group.peers[i].build && IsBrawlOnline(group.peers[i].build);
   }
 
   // In a shared match Brawl Online's own Unranked plugin turns pausing off, whoever the peer is.
@@ -2285,7 +2359,7 @@ public:
     case HOOK_STAGE_CREATE:
       if (phase_ == Phase::SetUp)
       {
-        WriteMatchStart(g, *setup_);
+        WriteMatchStart(g, *setup_, BorrowedRules());
         phase_ = Phase::Started;
       }
       else if (phase_ == Phase::Started)
@@ -2464,6 +2538,17 @@ public:
     connected_ = true;
     if (!picked_.ready)
       return 0;
+    // HELLO is complete here, even if Versus prepared the pick earlier. Load checks this
+    // same copy. PPOnline's layoutByte also cleans the tag before writing PAD_CONFIG.
+    if (!layouts_)
+      picked_.layout = DEFAULT_LAYOUT;
+    else
+    {
+      for (size_t i = 0; i < 11; ++i)
+        if (picked_.layout[i] > 0x0E)
+          picked_.layout[i] = DEFAULT_LAYOUT[i];
+      picked_.layout[11] &= 0xF0;
+    }
     const auto bytes = EncodePicks(picked_, MyPort());
     if (bytes.size() > cap)
       return 0;
@@ -2890,10 +2975,49 @@ private:
 
   // ---- the match's start (Orca Match::OnMatchSetup, Live::Prepare/Pick) ----
 
+  std::optional<OwnRules>* BorrowedRules()
+  {
+    return GameOwnsSetup() && !replaying_ ? nullptr : &own_rules_;
+  }
+
+  void RestoreRules(const Guest& g, bool keep)
+  {
+    if (!own_rules_)
+      return;
+    const u32 rule = Global(g, GG_SET_RULE), record = Global(g, GG_RECORD);
+    const u32 stage = Global(g, GG_SELECT_STAGE);
+    const auto& own = *own_rules_;
+    // Retry on the next loop if a menu object is still being loaded.
+    const bool rules = rule && g.Write(rule, own.rule.data(), static_cast<u32>(own.rule.size()));
+    const bool items = record && g.Write(record + RECORD_MENU, &own.items, 1);
+    const bool hazards = stage && g.Write(stage + SELECT_STAGE_HAZARDS, &own.hazards, 1);
+    if (own.switches)
+    {
+      const auto lines = CodeMenuLines(g);
+      if (!lines.empty())
+      {
+        for (const auto& line : lines)
+        {
+          const auto saved = own.menu.find(line);
+          if (saved != own.menu.end())
+            g.Write(line.first + CODE_MENU_VALUE, saved->second.data(), 4);
+        }
+        g.Set8(CODE_MENU + 0x08, (*own.switches)[0]);
+        g.Set8(CODE_MENU + 0x0C, (*own.switches)[1]);
+      }
+    }
+    if (rules && items && hazards && !keep)
+      own_rules_.reset();
+  }
+
   u32 MatchSetup(const Guest& g, u32 stage_kind)
   {
     if (phase_ != Phase::Waiting)
       return stage_kind;
+    // A rematch can skip the menus. Restore before the host reads 1v1-friends, retaining
+    // the first copy through the next game. An offline match gets its rules back too.
+    if (own_rules_)
+      RestoreRules(g, kit->InMatch());
     // Orca Live::Prepare (Live.cpp:1081): a select the other player left starts no match of its own;
     // the game's is quit once it is in the fight (LeaveAloneMatch).
     alone_ = 0;
@@ -2945,6 +3069,8 @@ private:
       return stage_kind;
     mine.character = player.character;
     mine.costume = player.costume;
+    if (!replaying_)
+      mine.layout = SelectedLayout(g, select_port_);
     mine.ready = true;
     const u32 stage = stage_kind == 0 ? SelectedStage(g) : stage_kind;
     if (ValidStage(stage))
@@ -2998,7 +3124,7 @@ private:
       SeatRecords(g, SelectSeats());
     own_players_ = ReadSelectedPlayers(g);
     results_shown_ = false;
-    WriteMatchSetup(g, *setup_);
+    WriteMatchSetup(g, *setup_, BorrowedRules());
     return true;
   }
 
@@ -3032,14 +3158,19 @@ private:
     if (phase_ == Phase::Waiting)
     {
       // Back to the player's own picks, after the results screen and before the character screen.
-      if (!own_players_)
+      if (!own_players_ && !own_rules_)
         return false;
-      if (CurrentScene(g, "scVsResult"))
+      const auto scene = SceneName(g, 4);
+      if (scene == "scVsResult")
         results_shown_ = true;
-      else if (results_shown_ || CurrentScene(g, "scSelctCharacter") || CurrentScene(g, "muMenuMain"))
+      else if (results_shown_ || scene == "scSelctCharacter" || scene == "muMenuMain" || scene == "scTitle")
       {
-        costumes_.Restore(g);
-        WriteSelectedPlayers(g, *std::exchange(own_players_, std::nullopt));
+        RestoreRules(g, false);
+        if (own_players_)
+        {
+          costumes_.Restore(g);
+          WriteSelectedPlayers(g, *std::exchange(own_players_, std::nullopt));
+        }
       }
       return false;
     }
@@ -3048,7 +3179,7 @@ private:
     {
       if (!in_match && !MatchScenePending(g))
         return false;
-      WriteMatchStart(g, *setup_);
+      WriteMatchStart(g, *setup_, BorrowedRules());
       phase_ = Phase::Started;
     }
     if (!in_match)
@@ -3569,6 +3700,7 @@ private:
   u32 alone_ = 0;
   std::array<u32, 4> start_held_{};
   std::optional<SelectedPlayers> own_players_;  // until the match and its results are over
+  std::optional<OwnRules> own_rules_;
   bool results_shown_ = false;
   std::optional<u32> game_set_, quit_;
   static constexpr int QUIT_SENT_FRAMES = 30;
@@ -3608,6 +3740,7 @@ private:
   }
   bool drawn_ = false, replaying_ = false;
   bool code_set_ = false, no_pause_ = false, stage_hazards_ = false;
+  bool layouts_ = false;  // agreed per connection, including rematches
   bool pause_words_set_ = false;  // NoPause ran in this match
   mutable bool l1_unread_ = false;  // noted once a match
   std::array<CodeWord, 2> match_code_{{

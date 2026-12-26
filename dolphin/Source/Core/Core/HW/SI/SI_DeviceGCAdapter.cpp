@@ -19,6 +19,8 @@
 #include "Core/System.h"
 #include "InputCommon/GCAdapter.h"
 
+#include "../../../../../Externals/yougame/yougame_dolphin_adapter.h"
+
 namespace SerialInterface
 {
 CSIDevice_GCAdapter::CSIDevice_GCAdapter(Core::System& system, SIDevices device, int device_number)
@@ -70,7 +72,8 @@ int CSIDevice_GCAdapter::RunBuffer(u8* buffer, int request_length)
     // This returns an error value if there is no controller plugged
     // into this port on the hardware gc adapter, exposing it to the game.
     // A port driven by the automation harness counts as connected even without an adapter.
-    if (!GCAdapter::DeviceConnected(m_device_number) &&
+    if (!YouGameAdapter::PortConnected(m_device_number,
+                                       GCAdapter::DeviceConnected(m_device_number)) &&
         !Harness::IsPadOverridden(m_device_number))
     {
       const u32 device = Common::swap32(SI_NONE);

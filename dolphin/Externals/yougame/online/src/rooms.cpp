@@ -1,5 +1,6 @@
 #include "rooms.hpp"
 #include "links.hpp"
+#include "dev_site.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -64,6 +65,11 @@ std::string encoded(const std::string &text) {
   }
   return out;
 }
+#ifdef YOUGAME_DEV_SITE
+std::string origin(const std::string& url) {
+  return devAddress(url, true) && url.find_first_of("\r\n\t\\") == std::string::npos ? devRooms : "";
+}
+#else
 std::string origin(std::string url) {
   if (url.rfind("https://", 0) == 0) url = "wss" + url.substr(5); // the site names its rooms server by its web address
   if (url.find_first_of("\r\n\t\\") != std::string::npos) return "";
@@ -89,6 +95,7 @@ std::string origin(std::string url) {
   if (host != "rooms.yougame.co" && host != "rooms-staging.yougame.co") return "";
   return "wss://" + host + (port == 443 ? "" : ":" + std::to_string(port));
 }
+#endif
 std::optional<V> ticketInfo(const std::string &ticket) {
   if (ticket.empty() || ticket.size() > 4096) return std::nullopt;
   const auto dot = ticket.find('.');

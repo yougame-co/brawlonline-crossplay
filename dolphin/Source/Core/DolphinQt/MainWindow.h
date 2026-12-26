@@ -263,6 +263,7 @@ private:
   bool m_stop_confirm_showing = false;
   bool m_stop_requested = false;
   bool m_exit_requested = false;
+  bool m_close_with_game = false;
   // LetGoOfAdapterWithoutGame: how many looks in a row found no game and another program in front,
   // and whether the GameCube adapter is let go.
   int m_looks_without_game = 0;
