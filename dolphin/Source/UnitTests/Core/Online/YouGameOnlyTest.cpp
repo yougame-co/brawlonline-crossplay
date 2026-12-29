@@ -30,6 +30,7 @@
 #include "Common/FileUtil.h"
 #ifdef BO_YOUGAME_ONLY
 #include "profiles/BrawlOnlineCardRanked.h"
+#include "profiles/BrawlOnlineDirect.h"
 #endif
 
 using namespace Online;
@@ -227,6 +228,10 @@ TEST(YouGameOnly, AsksNoServer)
     EXPECT_TRUE(Client::FindMatch(options));
     EXPECT_FALSE(Client::SearchMode());
   }
+  // Direct from the app needs the app's offer for the signed-in player. Without it: a line, no search.
+  EXPECT_TRUE(Client::FindMatch(Search(Mode::Direct, "MADE#1")));
+  EXPECT_FALSE(Client::SearchMode());
+  OmcKit::PPOM::app_direct_offer = 1;
   for (const auto& options : shown)
   {
     EXPECT_FALSE(Client::FindMatch(options));
@@ -238,6 +243,7 @@ TEST(YouGameOnly, AsksNoServer)
     listen(1s);
     Client::Cleanup();
   }
+  OmcKit::PPOM::app_direct_offer = 0;
   // Ranked, as when the YouGame app offers it: a search through the app, and no server beside it.
   OmcKit::PPOM::ranked_offer = 1;
   EXPECT_FALSE(Client::FindMatch(Search(Mode::Ranked)));
