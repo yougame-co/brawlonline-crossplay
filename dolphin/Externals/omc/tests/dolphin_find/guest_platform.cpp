@@ -175,7 +175,8 @@ struct GuestSite : Offline
       return done({200, R"({"results":"https://staging.yougame.co/api/results"})"});
     if (by_code && r.url == "https://staging.yougame.co/api/results/receipts")
     {
-      if (posts == 2 && r.method == "POST" && r.bearer.empty() && r.body == "previous-result")
+      // The first match's status can still show when the second join starts, so this can come just before it.
+      if ((posts == 1 || posts == 2) && r.method == "POST" && r.bearer.empty() && r.body == "previous-result")
         ++uploads;
       return done({201, "{}"});
     }

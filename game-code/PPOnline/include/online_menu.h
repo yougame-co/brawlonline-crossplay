@@ -22,6 +22,9 @@ namespace OnlineMenu {
     void codeEntered(const char* code);  // from CodeEntry: set the code and start the search
     int currentMode();                  // PPOM::Mode of the online CSS, -1 outside it
     bool appSinglesOnly();
+    bool youGameOnly();                 // no server of the game's own: only what YouGame matches is shown
+    bool youGameRanked();               // ... with Ranked
+    bool cupCodes();                    // this Dolphin takes tournament match codes in Direct
     void explainLockedMode();
     void blockLockedMode();
     bool modesLocked();                 // logged out or update required: no online mode
@@ -75,6 +78,7 @@ namespace OnlineMenu {
     bool anyonePick(u16 kind, u16 asl);  // this player's pick (false: not now); asl: PPOM::aslWord's
     const char* anyoneText();            // the stage select's header line
     const char* readyStageText();        // the same line while the opponent waits for the pick, or ""
+    bool stageTimeUp();                  // the time for this player's stage pick runs out: leave without one
     bool nobodyPlaysHere();              // the online match is a replay or a watched room game
     void prepareCss();                   // the CSS is about to be built (sqNetAnyOkiraku)
     void menuPageRunning(u8* page);      // a menu page the launcher's join can leave from ran

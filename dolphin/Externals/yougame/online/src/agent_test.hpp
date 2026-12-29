@@ -1,6 +1,7 @@
 // An agent test seat (YOUGAME_AGENT_TEST=1 in its environment) plays on staging only, never on
 // production. Real players never have the variable, so nothing changes for them.
 #pragma once
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -34,8 +35,8 @@ inline bool productionYouGame(const std::string& url) {
 }
 
 // The HTTP user agent. Agents' test runs (YOUGAME_TEST_LABEL set) carry the app's own test mark, so the site queues them
-// apart from players; with YOUGAME_TEST_POOL=<tag> too, staging pairs them only with seats of the same tag (web
-// lib/test-pool.ts), so several runs search at once. A tag that isn't 1 to 40 letters, digits, `-` or `_` adds nothing.
+// apart from players; with YOUGAME_TEST_POOL=<tag> too, staging pairs them only with seats of the same tag,
+// so several runs search at once. A tag that isn't 1 to 40 letters, digits, `-` or `_` adds nothing.
 inline std::string onlineUserAgent(const char* label, const char* pool) {
   std::string ua = "YouGameOnline/1";
   if (!label || !*label) return ua;
@@ -112,7 +113,15 @@ private:
 class FreshAgent final : public StagingOnly {
 public:
   FreshAgent(std::unique_ptr<Platform> inner, const char* data) : StagingOnly(std::move(inner)) {
-    if (data && *data) root_ = p_->replayDataDir(data);
+    if (!data || !*data) return;
+    namespace fs = std::filesystem;
+    const auto root = p_->replayDataDir(data);
+    std::error_code ec;
+    const auto path = fs::u8path(root);
+    if (!root.empty() && fs::is_directory(fs::symlink_status(path, ec)) && !ec && fs::is_empty(path, ec) && !ec)
+      root_ = root;
+    else
+      p_->log("YouGame: fresh test seat needs an empty data folder. File uploads disabled.");
   }
   std::string loadSecret(const std::string& name) override {
     const auto it = store_.find(name);
@@ -133,7 +142,7 @@ public:
   std::string replayDataDir(const std::string&) override { return root_; }
   std::vector<std::string> listFiles(const std::string& dir, const std::string& suffix) override {
     if (root_.empty() || p_->replayDataDir(dir) != p_->replayDataDir(root_ + "/Receipts")) return {};
-    return p_->listFiles(dir, suffix);
+    return p_->listFiles(root_ + "/Receipts", suffix);
   }
 private:
   std::string root_;

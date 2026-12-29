@@ -82,7 +82,9 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#ifdef BO_SHARED_POOL
 #include "profiles/BrawlOnlineBoot.h"
+#endif
 #include "Core/WiiRoot.h"
 #include "Core/HW/Memmap.h"
 
@@ -731,12 +733,14 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   if (system.IsWii())
     savegame_redirect = DiscIO::Riivolution::ExtractSavegameRedirect(boot->riivolution_patches);
 
+#ifdef BO_SHARED_POOL
   const OmcKit::Options omc{.build = "BO " BO_BUILD_VERSION,
                             .app_pad = OmcKitFind::AppPad, .engine_release = "", .honours_pacing = true};
   const bool live = !NetPlay::IsNetPlayRunning() && !AchievementManager::GetInstance().IsHardcoreModeActive();
   const OmcKit::Boot omc_guard(live, omc,
       OmcKit::TaggedRing<Rollback::RollbackManager, Core::System, ::BrawlOnline::GetEngine>(
           Rollback::NUM_SAVE_SLOTS));
+#endif
   // Tests (PPR_TEST_BOOT_DELAY_MS=<ms>): the game boots that much later, as on a slow PC, where mm
   // answers a room join before the game's saves are set up (bug report #212).
   if (const char* delay = std::getenv("PPR_TEST_BOOT_DELAY_MS"); delay && *delay)

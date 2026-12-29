@@ -1,6 +1,7 @@
 // Copyright 2026 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "BoYouGameCard.h"
 #include "Core/Harness/Harness.h"
 
 #include <algorithm>
@@ -266,6 +267,7 @@ void RecomputePort(int port, u64 poll_index)
     detail::g_pad_override_mask.fetch_and(~bit, std::memory_order_relaxed);
 }
 
+#ifndef BO_YOUGAME_CARD
 void OnStateChanged(Core::State state)
 {
   if (state == Core::State::Starting)
@@ -293,6 +295,7 @@ void OnStateChanged(Core::State state)
   }
   Internal::NotifyWaiters();
 }
+#endif
 }  // namespace
 
 namespace detail
@@ -458,6 +461,10 @@ void OnVIFieldSlow(Core::System& system)
 }
 }  // namespace detail
 
+#ifdef BO_YOUGAME_CARD
+std::optional<u16> ResolvePort(const std::string&) { return std::nullopt; }
+bool Start(u16, HostCallbacks) { return false; }
+#else
 std::optional<u16> ResolvePort(const std::string& command_line_value)
 {
   std::string value = command_line_value;
@@ -517,6 +524,7 @@ bool Start(u16 port, HostCallbacks callbacks)
   NOTICE_LOG_FMT(HARNESS, "Harness listening on 127.0.0.1:{} ({})", port, s_host.frontend_name);
   return true;
 }
+#endif
 
 void Shutdown()
 {
@@ -525,7 +533,9 @@ void Shutdown()
 
   Online::Client::Shutdown();
   Online::NetPlaySession::Shutdown();
+#ifndef BO_YOUGAME_CARD
   Internal::StopServer();
+#endif
 
   detail::g_active.store(false);
   detail::g_pad_override_mask.store(0);

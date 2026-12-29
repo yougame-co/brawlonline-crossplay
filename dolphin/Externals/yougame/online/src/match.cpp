@@ -1,9 +1,10 @@
-// Match flow ported, without Qt, from YouGame's own Dolphin plugin code (YouGameMatch/QueueRules).
+// YouGame native match flow and queue rules.
 #include "match.hpp"
 #include "agent_test.hpp"
 #include "omc_release.hpp"
 #include "omc_codes.hpp"
 #include "omc_sign.hpp"
+#include "program_hash.hpp"
 #include "monocypher-ed25519.h"
 #include "omc/room_relay.h"
 #include <algorithm>
@@ -32,34 +33,16 @@ std::string unhex(const std::string& s) {
   }
   return out;
 }
-// SHA-256 (FIPS 180-4), for join codes and the replay journal.
+// For join codes and the replay journal.
 std::string sha256(const std::string& m, const ReplayExpired& expired = {}) {
-  static const uint32_t K[64]={0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
-    0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,
-    0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,
-    0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,
-    0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
-  uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-  std::string b=m; b+='\x80'; while (b.size()%64!=56) b+=char(0);
-  const uint64_t bits=uint64_t(m.size())*8; for (int i=7;i>=0;i--) b+=char(bits>>(i*8));
-  const auto r=[](uint32_t x,int n){ return (x>>n)|(x<<(32-n)); };
-  for (size_t at=0;at<b.size();at+=64) {
-    if (expired && at % 65536 == 0 && expired()) return {};
-    uint32_t w[64];
-    for (int i=0;i<16;i++) w[i]=uint32_t(uint8_t(b[at+i*4]))<<24|uint32_t(uint8_t(b[at+i*4+1]))<<16|uint32_t(uint8_t(b[at+i*4+2]))<<8|uint8_t(b[at+i*4+3]);
-    for (int i=16;i<64;i++) w[i]=w[i-16]+(r(w[i-15],7)^r(w[i-15],18)^(w[i-15]>>3))+w[i-7]+(r(w[i-2],17)^r(w[i-2],19)^(w[i-2]>>10));
-    uint32_t a=h[0],bb=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
-    for (int i=0;i<64;i++) {
-      const uint32_t t1=hh+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+K[i]+w[i], t2=(r(a,2)^r(a,13)^r(a,22))+((a&bb)^(a&c)^(bb&c));
-      hh=g; g=f; f=e; e=d+t1; d=c; c=bb; bb=a; a=t1+t2;
-    }
-    h[0]+=a; h[1]+=bb; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
-  }
-  crypto_wipe(b.data(),b.size());
-  std::string out; for (auto x:h) for (int i=3;i>=0;i--) out+=char(x>>(i*8));
-  return out;
+  Sha256 hash;
+  size_t at=0;
+  do {
+    if (expired && expired()) return {};
+    const auto n=std::min<size_t>(65536,m.size()-at);
+    hash.add(m.data()+at,n); at+=n;
+  } while (at<m.size());
+  return hash.finish();
 }
 bool proposal(const std::string& p) { return p.size()==32 && p.find_first_not_of("0123456789abcdef")==std::string::npos; }
 std::string statusCode(const std::string& code) {
@@ -68,6 +51,8 @@ std::string statusCode(const std::string& code) {
       "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos) return "other";
   return code;
 }
+const char* const CUP_GONE="The match room is gone. Enter your code again or check your bracket.";
+const char* const SET_GONE="The match room is gone. This set may not count.";
 const char* cupError(const std::string& code) {
   if (code=="cup_unknown") return "That match code isn't right. Check it and try again.";
   if (code=="cup_early") return "This match isn't open yet.";
@@ -80,6 +65,17 @@ const char* cupError(const std::string& code) {
   if (code=="build_mismatch") return "Your game files are different. Both players need the same version.";
   if (code=="update_required") return "Update your game to play tournament matches.";
   return nullptr;
+}
+// False when an account's direct search isn't something this app or site can do. The site names an unknown player
+// only when it looks the code up as an account's, which would never find a guest.
+bool directTaken(const V& a,bool automatic) {
+  const auto code=str(a,"code");
+  // Automatic selection already exposes these refusals to games. A game
+  // probing account-only Direct instead expects the unsupported signal.
+  if (automatic && (code=="search_unavailable" || code=="ambiguous_direct")) return true;
+  for (const char* no:{"unsupported","search_unavailable","bad_request","badRequest","unknown_code","ambiguous_direct"})
+    if (code==no) return false;
+  return str(a,"error").rfind("Unknown request",0)!=0;
 }
 std::string words(const V& a) {
   const auto code = str(a,"code");
@@ -101,7 +97,7 @@ std::string clean(std::string s) { // NAME=value lines cannot carry embedded lin
 // libomc refuses the whole ticket on a bad OMC_ line, so anything else sends nothing.
 std::string lower(std::string s) { for (auto& c:s) if (c>='A'&&c<='F') c=char(c-'A'+'a'); return s; }
 bool reservedOptions(const V& t) {
-  return t.get("cup") || t.get("direct") || t.get("connect_code") || t.get("create_room") || t.get("room_code") || t.get("pair");
+  return t.get("opponent_game") || t.get("cup") || t.get("direct") || t.get("connect_code") || t.get("create_room") || t.get("room_code") || t.get("pair");
 }
 std::string roomLower(std::string s) { for (auto& c:s) if (c>='A'&&c<='Z') c=char(c-'A'+'a'); return s; } // lower is for hex
 std::string equivTags(const json::Value* e,const std::string& mine) {
@@ -350,7 +346,7 @@ Match::Match(Loop& l, Platform& p, MatchConfig c, Send s, Channel open)
   h.ctx=this;
   h.send_frame=[](void* ctx,const char* f,size_t n){
     auto* m=static_cast<Match*>(ctx); if (!m->conn_) return -1;
-    m->send(m->conn_,std::string(f,n)); return 0;
+    m->roomFrame(std::string(f,n)); return 0;
   };
   h.log=[](void* ctx,const char* line){ static_cast<Match*>(ctx)->platform_.log(line); };
   rr_=omc_rr_new(&h);
@@ -404,9 +400,32 @@ uint64_t Match::resetSnapshot(bool newFind,bool paired) {
   if (newFind && paired) submittedPairSeed_.swap(nextPairSeed_);
   else wipe(nextPairSeed_);
   clearSnapshot(newFind);
+  // Until Loop handles the post, expose neither the old search's wait nor a ready match.
+  // A failure already delivered before Cancel stays readable until the next Find.
+  if (!failed_ && (shownPhase_!="idle" || !text_.empty())) {
+    shownPhase_="idle"; text_.clear();
+    status_=Object().str("phase",shownPhase_).str("text",text_).flag("queued",false).text();
+    ++shown_;
+  }
   lobbyStatus_.clear(); roomError_.clear(); pairStatus_.clear();
+  heldInvite_.clear(); roomLeft_.clear();
   if (newFind) setResult_.clear();
   return ++requestedFind_;
+}
+// An incoming invitation cannot replace a running match. Keep only safe
+// options for a later explicit room Find. A pending Find or Cancel has
+// already retired this match, so a newer join still takes its own turn.
+bool Match::holdInvite(const V& invite) {
+  if (phase_!="matched" || (!mesh_ && !hosted_ && (!current_ || current_->finished))) return false;
+  std::lock_guard lock(snapshot_);
+  if (runningFind_!=requestedFind_) return false;
+  joinedHello_=true;
+  const auto room=roomLower(str(invite,"room")), mode=str(invite,"inviteMode");
+  if (!Rooms::validCode(room) || room==roomLower(friendRoom_) || room==roomLower(room_)) return true;
+  Object kept; kept.str("room",room);
+  for (const auto& m:config_.modes) if (m.id==mode) { kept.str("inviteMode",mode); break; }
+  heldInvite_=config_.roomTarget(parse(kept.text()));
+  return true;
 }
 // A repeated Find of the room this game is in changes nothing, so it must not reset the running match's
 // snapshot either. A Find or Cancel already on its way (requestedFind_) or a released link means it isn't in it.
@@ -420,6 +439,8 @@ bool Match::sameRoom(const std::string& mode,const std::string& target) const {
          !(shownPhase_=="matched" && (!current_ || current_->finished));
 }
 void Match::clearSnapshot(bool newFind) {
+  roomOpen_=false;
+  comparisonId_=0;
   otherVersion_=0;
   readyMesh_.reset(); wipe(output_); handed_=true; taken_=false; opponent_.clear();
   poolFind_.reset();
@@ -433,12 +454,16 @@ void Match::clearSnapshot(bool newFind) {
 }
 void Match::show(const std::string& phase,const std::string& text,const std::string& error,const std::string& code,bool opened,const std::string& roomMode,const std::string& reason) {
   const std::string shown=phase=="queue" && !accepted_.empty()?"proposed":phase;
-  auto o=Object().str("phase",shown).str("text",text);
   std::lock_guard lock(snapshot_);
-  queued_=runningFind_==requestedFind_ && phase=="queue" && mode_=="queue" && conn_ && (opened || queued_);
+  // The caller can reset during a callback, before Loop advances generation_.
+  if (runningFind_!=requestedFind_) { phase_=phase; return; }
+  auto o=Object().str("phase",shown).str("text",text); // text may refer to text_
+  queued_=phase=="queue" && mode_=="queue" && conn_ && (opened || queued_);
   if (!queued_ || shown!="queue") otherVersion_=0;
   o.flag("queued",queued_);
-  if ((guestRoom() || (automatic_ && !finding_)) && phase!="idle") o.str("identity",guest()?"guest":localAccount_?"library":"app");
+  if ((guestRoom() || ((automatic_ || accountCode()) && !finding_)) && phase!="idle") o.str("identity",guest()?"guest":withoutApp_?"library":"app");
+  // The account the site gave this seat to, in its own words. A go's fresh ticket is the same seat's, so it stays.
+  if (const auto account=str(ticket_,"account"); !account.empty() && phase!="idle") o.str("account",account);
   if (!error.empty()) o.str("error",error).str("code",statusCode(code));
   if (!roomMode.empty()) o.str("room_mode",roomMode);
   if (!reason.empty()) o.str("reason",reason);
@@ -473,6 +498,9 @@ void Match::find(const std::string& mode,const std::string& target) {
 }
 // Use the same resolved settings as the host, including the launching app's staging choice.
 void Match::find(const std::string& mode,const std::string& target,MatchConfig active,uint64_t request) {
+  // An invitation on Loop belongs to the running search. Never adopt a pending Find's id.
+  const auto owner=request?request:runningFind_;
+  { std::lock_guard lock(snapshot_); if (owner!=requestedFind_) return; }
   // A new Find can beat the next pump after set_report + done.
   if (flushSet()) detachSet();
   const auto t=parse(target);
@@ -482,17 +510,19 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   // resetSnapshot has already cleared taken_, so finishLink can't tell.
   const bool released=phase_=="matched" && !mesh_ && !hosted_ && (!current_ || current_->finished);
   if (released) over();
-  else if (mode=="room" && !reservedOptions(t) && !selectedRoom.empty() && roomLower(selectedRoom)==roomLower(friendRoom_)) return;
+  else if (!request && mode=="room" && !reservedOptions(t) && !selectedRoom.empty() && roomLower(selectedRoom)==roomLower(friendRoom_)) return;
   // The host can be out for a moment after a match, on the way back to the same code.
   const bool rematch=mode=="room" && !lastRoom_.empty() && roomLower(selectedRoom)==lastRoom_ && loop_.now()-lastRoomAt_<60000;
   lastRoom_.clear();
+  cancel(); // retire the old room and its callbacks before publishing under the new id
   {
     std::lock_guard lock(snapshot_);
+    if (owner!=requestedFind_) return;
     clearSnapshot(true);
+    heldInvite_.clear(); roomLeft_.clear();
     setResult_.clear();
-    runningFind_=request?request:requestedFind_;
+    runningFind_=owner;
   }
-  cancel();
   const auto badOptions=[this](const char* text){ fail(text,nullptr,"bad_options"); };
   const bool direct=mode=="direct", create=mode=="create_room";
   if (mode!="queue" && mode!="friend" && mode!="room" && mode!="invite" && !direct && !create) {
@@ -504,6 +534,8 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   if (const char* error=active.validationError()) return badOptions(error);
   // Older versions reject both new modes before touching the network.
   // Keep ignoring unrelated options from already shipped games.
+  if (t.get("opponent_game") && ((!direct && mode!="friend") || !opponentGameId(str(t,"opponent_game"))))
+    return badOptions("Choose a game for the opponent's code.");
   const auto* pair=t.get("pair");
   if ((mode=="queue" && (t.get("direct") || t.get("connect_code") || t.get("create_room") || t.get("room_code"))) ||
       ((direct || create || mode=="room") && (t.get("pair") || t.get("create_room") ||
@@ -534,15 +566,18 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
       pair->object.size()!=2 || !pairHex(str(*pair,"id"),32) || !pairHex(str(*pair,"partner"),64)))
     return badOptions("Choose a valid partner for a 2v2 search.");
   const bool byCode=direct || create || (mode=="room" && selectedRoom.size()==4);
-  // The YouGame account plays by code too, a room only with two players.
-  const bool automatic=str(t,"account")=="auto";
-  const bool room=automatic?!active.omc1() && active.selected.players==2:active.guest;
-  if (byCode && ((!direct && !room) || t.flag("ranked")==true))
-    return badOptions("Choose guest play for a match by code.");
   const bool group=(create || mode=="room") && active.omc1() && active.selected.players==4 &&
                    active.selected.minPlayers==4 && active.selected.seatsPerComputer==1 && active.seats==1;
   roomLobby_=group && t.flag("room_lobby")==true &&
              (active.freeForAll() || (active.selected.id=="2v2" && active.selected.pool=="omc-1:pplus-2v2"));
+  const bool automatic=str(t,"account")=="auto";
+  const bool teamCode=roomLobby_ && !active.freeForAll() && !automatic && !active.guest;
+  const bool room=(!automatic && active.guest) || (!active.omc1() && choice.players==2) || teamCode;
+  if (byCode && ((!direct && !room) || t.flag("ranked")==true))
+    return badOptions("Choose guest play for a match by code.");
+  if (byCode && teamCode && (t.get("channel") || unhex(active.fingerprint).size()!=32 ||
+      (create && !t.get("room_code"))))
+    return badOptions("Choose a private team room with a four-letter code.");
   if (active.selected.pool=="omc-1:pplus-ffa" && (!active.freeForAll() || !roomLobby_))
     return badOptions("Choose a four-player room for free-for-all.");
   if (roomLobby_) active.engineRelease.reset();
@@ -557,6 +592,8 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   // started), so a build the app runs needs no slug of its own. hello() fails with this message when nothing names it.
   if (active_.agentTest && !active_.staging) return badOptions("This test seat plays on staging only.");
   if (request && platform_.gameInFront()) focusUntil_=loop_.now()+10000;
+  codeSeat_=rematch?lastCodeSeat_:std::nullopt;
+  lastCodeSeat_.reset();
   automatic_=str(t,"account")=="auto";
   allowGuest_=active_.guest && t.flag("ranked")!=true && (!rankedSet() || cupSet());
   localAccount_=mismatchLogged_=false;
@@ -584,11 +621,16 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   // result of its own (another build's result naming this tag puts both in one group). Only a well-formed tag is sent.
   if (unhex(active_.fingerprint).size()==32) req.str("omc_fingerprint",lower(active_.fingerprint));
   if (active_.engineRelease) req.str("omc_engine_release",*active_.engineRelease);
-  // The name and version the game's omc HELLO gives ("Brawl Online v0.2.15"), for the pool's build-pair record only.
+  // The name and version the game's omc HELLO gives ("Your Game v1.2.3"), for the pool's build-pair record only.
   if (!active_.copyBuild.empty() && active_.copyBuild.size()<=256) req.str("copy_build",active_.copyBuild);
-  // The game's own matchmaker, when it pairs its own copies itself (crossplay MATCHMAKER-PROTOCOL.md own_mm): the pool
+  // The game's own matchmaker, when it pairs its own copies itself: the pool
   // never pairs two seats with the same one. Only 1-32 of a-z 0-9 - goes on.
-  if (const auto om=str(t,"own_mm"); !om.empty() && om.size()<=32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")==std::string::npos) req.str("own_mm",om);
+  if (const auto om=str(t,"own_mm"); ownName(om)) {
+    req.str("own_mm",om);
+    // Copies that name the same key can start a match together, so an ordinary search may pair them after all.
+    if (const auto key=str(t,"own_mm_key"); mode=="queue" && t.flag("ranked")!=true && cup.empty() && !rankedSet() && !randomTeams() && ownName(key))
+      req.str("own_mm_key",key);
+  }
   if (!cup.empty()) req.str("cup",cup);
   if (accountSet()) {
     if (selected.players!=2 || selected.minPlayers!=2 || selected.seatsPerComputer!=1 || active_.seats!=1 ||
@@ -596,6 +638,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
         t.flag("ranked")==true || unhex(active_.fingerprint).size()!=32)
       return badOptions("Choose a two-player Ranked search.");
     req.str("queue","casual");
+    if (!cupSet()) req.num("local_players",1);
   }
   if (randomTeams()) {
     if (!guest() && (t.flag("ranked")==true || t.get("room") || selected.players!=4 || selected.minPlayers!=4 ||
@@ -615,15 +658,18 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     if (!own.empty()) req.str("connect_code",own);
   }
   if (create) {
-    const auto code=upperCode(str(t,"room_code"));
-    if (!externalRoom(code)) return badOptions("Choose a valid four-letter room code.");
-    req.flag("create_room",true).str("room_code",code);
+    { std::lock_guard lock(snapshot_); creatingRoom_=true; }
+    req.flag("create_room",true);
+    if (t.get("room_code") || active_.guest || automatic_) {
+      const auto code=upperCode(str(t,"room_code"));
+      if (!externalRoom(code)) return badOptions("Choose a valid four-letter room code.");
+      req.str("room_code",code);
+    }
   }
   if (mode=="friend") req.str("direct",name);
   directTo_=direct?upperCode(str(t,"direct")):mode=="friend"?name:"";
   // The answer to the site's "choose_opponent_game", when one code belongs to players of two games.
-  if (const auto game=str(t,"opponent_game"); !directTo_.empty() && !game.empty() && game.size()<=32 &&
-      game.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")==std::string::npos) req.str("opponent_game",game);
+  if (t.get("opponent_game")) req.str("opponent_game",str(t,"opponent_game"));
   if (mode=="room") {
     friendRoom_=str(t,"room");
     // Room ids are lower case. A typed one may not be.
@@ -638,7 +684,12 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   rematchTries_=rematch?0:-1;
   if (byCode) waitUntil_=loop_.now()+(direct?10:30)*60000;
   if (direct) directUntil_=waitUntil_;
-  codeSearch_=byCode || (mode=="room" && automatic && !codeRoom_.empty() && friendRoom_==codeRoom_);
+  codeSearch_=byCode || (mode=="room" && (codeSeat_ || (!codeRoom_.empty() && friendRoom_==codeRoom_)));
+  if (mode=="room" && !hostedRoom_.empty() && friendRoom_==hostedRoom_) {
+    std::lock_guard lock(snapshot_);
+    creatingRoom_=true;
+    codeSearch_=true;
+  }
   if (mode=="room") { std::lock_guard lock(snapshot_); openRoom_=roomLower(friendRoom_); }
   // An agent's test copy names the pool its search is tagged with (the user agent carries it, agent_test.hpp), so a
   // run's log shows which seats it can meet. Real players have no test label: nothing is logged for them.
@@ -648,13 +699,14 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     platform_.log("YouGame online: test search ("+mode+"), "+requestType_+", pool "+(at==std::string::npos? std::string("none") : ua.substr(at+mark.size())));
   }
   // In auto mode only the selected broker may receive the guest's private seed.
-  if (!automatic_ && (mode=="queue" || guestRoom() || active_.omc1())) findKey(pair!=nullptr);
+  // A signed-in code seat's ticket names the session that will sign the result.
+  if (!automatic_ && (mode=="queue" || guestRoom() || (accountCode() && !accountDirect()) || active_.omc1())) findKey(pair!=nullptr);
   if (pair && (findSeed_.empty() || publicKey(findSeed_)==str(*pair,"partner")))
     return badOptions("Exchange new session keys before searching as a pair.");
   if (!automatic_ && t.flag("joint_pool")==true && findSeed_.empty()) return fail("Couldn't make the match's signing key.");
   finding_=true; helloTries_=0; helloAt_=0;
   accountUntil_=loop_.now()+8000;
-  show(direct || (mode_=="room" && (guest() || allowGuest_))?"room":"queue",searchText_);
+  show(codeRoom() || (mode_=="room" && allowGuest_)?"room":"queue",searchText_);
   hello();
 }
 bool Match::guestRequest() {
@@ -664,6 +716,14 @@ bool Match::guestRequest() {
   }
   auto req=parse(request_);
   const auto add=[&](const char* key,const std::string& value){ req.object.emplace_back(key,parse(json::quote(value))); };
+  if (req.get("direct") && !req.get("connect_code")) {
+    const auto own=upperCode(str(parse(target_),"connect_code"));
+    if (!connectCode(own)) {
+      fail(own.empty()?"Sign in to YouGame or enter your own connect code.":"That isn't a connect code (like ABCD#123)",nullptr,"bad_code");
+      return false;
+    }
+    add("connect_code",own);
+  }
   if (guestRoom() && req.get("room")) {
     friendRoom_=friendRoom_.size()==4?upperCode(friendRoom_):roomLower(friendRoom_);
     if (!Rooms::validCode(friendRoom_) && !shortRoom(friendRoom_)) {
@@ -701,10 +761,14 @@ bool Match::codeAnswered(const V& result) const {
   const bool create=req.flag("create_room")==true;
   const auto asked=str(req,create?"room_code":"room");
   if (Rooms::validCode(asked)) return str(result,"room")==asked;
+  if (create && asked.empty()) {
+    const auto code=str(result,"room_code");
+    return result.flag("create_room")==true && shortRoom(code) && !externalRoom(code);
+  }
   return upperCode(str(result,"room_code"))==asked && (!create || result.flag("create_room")==true);
 }
 
-// The page's hello.account is a game pseudonym (game-identity.ts). A local
+// The page's hello.account is a game pseudonym. A local
 // app can omit it, in which case only an identified ticket can tell us.
 // Never compare a browser player id, alias seat, or display name.
 void Match::compareAppAccount(const std::string& pseudo,const std::string& accountId) {
@@ -790,7 +854,21 @@ void Match::hello() {
       if (!active_.slug.empty()) platform_.log("YouGame online: the app named this game (yougame_online_find_waits_for_app)");
     }
     if (finding_ && active_.slug.empty()) return fail(NO_SLUG,nullptr,"bad_options");
+    if (finding_ && signedTeamRoom()) {
+      // The app page can identify the account without a separate signedIn field.
+      const auto account=str(*r,"account");
+      const bool signedIn=r->get("signedIn") ? r->flag("signedIn")==true : !account.empty();
+      if (withoutApp_ || !signedIn || account=="guest" ||
+          (r->get("playerPending") && r->flag("playerPending")!=false))
+        return fail("Sign in to YouGame to join a team room.",nullptr,"signedOut");
+      const auto* modes=r->get("omcMenuModes");
+      if (!r->integer("omcNativeRooms",1,1) || !modes ||
+          std::none_of(modes->array.begin(),modes->array.end(),[](const V& v){ return v.string=="room-2v2"; }))
+        return fail("Team rooms aren't available for this copy.",nullptr,"search_unavailable");
+    }
     if (finding_ && !chooseAccount(*r)) return;
+    if (finding_ && codeSeat_ && codeSeat_->guest!=guest())
+      return fail("Use the same player to rejoin this room.",nullptr,"room_player");
     if (finding_ && randomTeams() && !guest() && !r->integer("omcNativeTeams",1,1))
       return fail("Update YouGame to play this mode.",nullptr,"app_update_required");
     if (finding_ && accountSet() && !withoutApp_ && cupSet() && !r->integer("omcCup",1,1))
@@ -799,7 +877,9 @@ void Match::hello() {
       return fail("Update YouGame to play Ranked.",nullptr,"app_update_required");
     if (finding_ && !guest() && parse(target_).flag("joint_pool")==true && !str(parse(target_),"channel").empty())
       return fail("Only guest queues can choose a channel.",nullptr,"bad_options");
-    if (finding_ && automatic_ && findSeed_.empty() && (mode_=="queue" || guestRoom() || active_.omc1())) {
+    // Bind a signed-in code seat to the same session that will sign the result.
+    if (finding_ && automatic_ && findSeed_.empty() &&
+        (mode_=="queue" || guestRoom() || (accountCode() && !accountDirect()) || active_.omc1())) {
       findKey();
       if (parse(target_).flag("joint_pool")==true && findSeed_.empty()) return fail("Couldn't make the match's signing key.");
     }
@@ -850,6 +930,8 @@ void Match::askWhyNotReady() {
       return fail(words(a),nullptr,code);
     if (const auto* r=a.get("result"); a.flag("ok")==true && r && !str(*r,"updateAvailable").empty())
       return fail("This version is out of date. Get the new one from the game's YouGame page.",nullptr,"update_required");
+    if (a.flag("ok")!=true && code=="app_update_required")
+      return fail("Your YouGame app is out of date. Update it to play online.",nullptr,code);
     fail(ONLINE_UNAVAILABLE,nullptr,"app_not_ready");
   },10000);
 }
@@ -904,13 +986,20 @@ void Match::begin() {
     ticket();
   }
 }
+static int ticketDelay(const V& answer) {
+  return int(std::max(answer.integer("retryAfter",1,86400).value_or(0),
+                      answer.integer("retry_after",1,86400).value_or(0)));
+}
 // Both the site and Rooms check admission. Only a recovering room asks us to
 // wait. Keep the same Find and let cancellation invalidate the scheduled retry.
 void Match::roomRefused(const V& a) {
-  if (str(a,"code")=="room_mode" && shortRoom(friendRoom_) && !str(a,"room_mode").empty()) {
-    // Let the game choose the matching four-player pool before retrying.
-    cancel();
-    return show("idle",str(a,"error"),str(a,"error"),"room_mode",false,str(a,"room_mode"));
+  if (str(a,"code")=="room_mode" && shortRoom(friendRoom_)) {
+    // The app can forward the site's mode directly. Never start another Find here.
+    const auto other=a.str("room_mode").value_or(str(a,"mode"));
+    if (other!=active_.selected.id && (other=="2v2" || other=="unranked" || other=="ffa")) {
+      cancel();
+      return show("idle",str(a,"error"),str(a,"error"),"room_mode",false,other);
+    }
   }
   // An account's first answer can say that this build has no Direct. Asking again won't change that.
   const bool never=accountDirect() && friendRoom_.empty() && phase_!="waiting";
@@ -920,7 +1009,8 @@ void Match::roomRefused(const V& a) {
     busyAt_=loop_.now()+gaps[rematchTries_++];
     return;
   }
-  const int wait=int(a.integer("retryAfter",1,86400).value_or(3));
+  const int delay=ticketDelay(a);
+  const int wait=delay?delay:3;
   const auto retry=loop_.now()+wait*1000;
   if (a.flag("retryBusy")==true && busyRetries_<5 && busySeconds_+wait<=15 &&
       (!droppedAt_ || retry<droppedAt_+20000)) {
@@ -929,7 +1019,7 @@ void Match::roomRefused(const V& a) {
     busyAt_=retry;
     return;
   }
-  retryAfter_=int(a.integer("retryAfter",1,86400).value_or(0));
+  retryAfter_=delay;
   const auto error=str(a,"error");
   const auto text=error.empty()?words(a):error;
   if (str(a,"code")=="removed") return fail(text,nullptr,"removed");
@@ -940,18 +1030,35 @@ void Match::roomRefused(const V& a) {
 void Match::roomEnded(const std::string& text,const std::string& code) {
   if (phase_!="matched") return fail(text,nullptr,code);
   if (!roomGone_) platform_.log("YouGame: the match's room is over ("+statusCode(code)+")");
+  { std::lock_guard lock(snapshot_); roomOpen_=false; }
   roomGone_=true; droppedAt_=rejoinAt_=busyAt_=0;
   if (rr_ && omc_rr_relaying(rr_)) omc_rr_end(rr_);
 }
 void Match::showRoomCodes(const V& result) {
   std::lock_guard lock(snapshot_);
+  roomOpen_=false;
   openRoom_=str(result,"room");
   openAlias_.clear();
   roomStatus_=",\"room\":"+json::quote(openRoom_);
   if (auto code=result.str("room_code")) {
-    roomStatus_+=",\"room_code\":"+json::quote(*code);
+    if (!creatingRoom_) roomStatus_+=",\"room_code\":"+json::quote(*code);
     openAlias_=roomLower(*code);
     if (result.flag("code_shared")==true) roomStatus_+=",\"code_shared\":true";
+  }
+  if (creatingRoom_ && runningFind_==requestedFind_ && Rooms::validCode(openRoom_)) {
+    if (openAlias_.empty() && openRoom_==hostedRoom_) {
+      // Only a fresh Find by long id can reuse the old code. A guest
+      // renewal asked for the code explicitly and must get it back.
+      if (roomLower(str(parse(target_),"room"))==openRoom_) openAlias_=hostedAlias_;
+      else { hostedRoom_.clear(); hostedAlias_.clear(); }
+    }
+    if (shortRoom(upperCode(openAlias_))) { hostedRoom_=openRoom_; hostedAlias_=openAlias_; }
+  }
+  // Whose room this is, for the player who typed the code.
+  if (const auto* host=result.get("room_host"); host && !str(*host,"name").empty()) {
+    Object shown; shown.str("name",capped(str(*host,"name"),256));
+    if (const auto game=str(*host,"game"); !game.empty()) shown.str("game",capped(game,256));
+    roomStatus_+=",\"room_host\":"+shown.text();
   }
 }
 bool Match::waitingExpired() {
@@ -981,27 +1088,32 @@ void Match::ticket(bool renew) {
       directRequest();
     }
     const bool first=accountCode() && !renew;
+    if (signedTeamRoom() && a.flag("ok")==true &&
+        (!result || result->str("queue")!="private" || result->str("mode")!="2v2" ||
+         !Rooms::validCode(str(*result,"room")) || !result->get("player") || str(*result->get("player"),"id").empty()))
+      return fail("The team room couldn't be opened.",nullptr,"unsupported");
+    if (first && directUntil_ && a.flag("ok")!=true && !directTaken(a,automatic_))
+      return fail("Direct matches aren't available here yet.",nullptr,"unsupported");
     if (first && a.flag("ok")==true && (!result || !codeAnswered(*result)))
       return fail(directUntil_?"Direct matches aren't available here yet.":"The room couldn't be opened. Try again later.",nullptr,"unsupported");
     // The app passes on the site's own answer. The library's host says waiting.
     const bool siteWaiting=first && result && str(*result,"code")=="waiting" && str(*result,"ticket").empty();
     if (waitUntil_ && result && (result->flag("waiting")==true || siteWaiting) && a.flag("ok")==true) {
       if (result->get("room")) showRoomCodes(*result);
-      busyAt_=loop_.now()+1000*result->integer("retryAfter",5,86400).value_or(5);
+      busyAt_=loop_.now()+1000*std::max(5,ticketDelay(*result));
       return show("waiting",searchText_);
     }
     if (a.flag("ok")!=true && str(a,"code")=="busy" && str(a,"error")==STORE_UNREAD) {
       if (renew) return rejoin();
-      if (phase_!="waiting") return fail(STORE_UNREAD,nullptr,"busy");
-      busyAt_=loop_.now()+60000;
-      return show("waiting",STORE_UNREAD);
+      // End the search even for callers that only consume next() events.
+      return fail(STORE_UNREAD,nullptr,phase_=="waiting"?"store_unread":"busy");
     }
     if (a.flag("ok")!=true && codeRoom()) {
       const auto code=str(a,"code");
       if (waitUntil_ && !renew && (code=="unreachable" || code=="noAnswer" || code=="timeout" || code=="rate" ||
           (code=="busy" && (directUntil_ || phase_=="waiting")))) {
         // Keep the original deadline even when several players share a network.
-        busyAt_=loop_.now()+1000*a.integer("retryAfter",5,86400).value_or(5);
+        busyAt_=loop_.now()+1000*std::max(5,ticketDelay(a));
         return show("waiting",searchText_);
       }
       // A request limit is no answer about the seat, and its wait outlasts the room's hold: keep the usual steps.
@@ -1016,14 +1128,19 @@ void Match::ticket(bool renew) {
       if (str(a,"code")=="cancelled") return cancel();
       // Only the app's answer page for a game it did not start proves a room (mpFriendRoom); the page of a game the
       // app started answers "Unknown request", and there the room's in-app ticket is the way in (the app's own join
-      // push, local-channel.ts JOIN: "join, then its in-app ticket"). So that one refusal asks mpTicket once instead.
+      // push: "join, then its in-app ticket"). So that one refusal asks mpTicket once instead.
       if (requestType_=="mpFriendRoom" && str(a,"error").rfind("Unknown request",0)==0) {
         requestType_="mpTicket"; return ticket();
       }
+#ifdef BO_YOUGAME_CARD
+      if (withoutApp_ && str(a,"code")=="signedOut")
+        return fail("Open the YouGame app to sign in.",nullptr,"signedOut");
+#else
       // A Find with "ask_sign_in": false (a game's silent search beside its own) never opens a sign-in.
       if (!guest() && !rankedSet() && !automatic_ && str(a,"code")=="signedOut" && withoutApp_ && !signing_ && parse(target_).flag("ask_sign_in")!=false) {
         localSeats_.clear(); signing_=true; show("signing_in","Sign in to YouGame in your browser...");
         ask("signIn","{}",[this](const V& result){
+          if (result.flag("ok")!=true && str(result,"code")=="declined") return cancel();
           if (result.flag("ok")!=true) return failAnswer("signIn",result);
           const auto* r=result.get("result"); const auto* c=r?r->get("code"):nullptr;
           const bool opened=r && r->flag("opened")==true;
@@ -1031,12 +1148,15 @@ void Match::ticket(bool renew) {
         });
         return;
       }
+#endif
       return failAnswer(requestType_,a);
     }
     // An older site can ignore the room and return a public ticket through either broker.
     if (!guest() && !first && (mode_=="room" || mode_=="invite") && a.flag("ok")==true &&
-        (!result || str(*result,"room")!=friendRoom_))
+        (!result || str(*result,"room")!=friendRoom_)) {
+      if (phase_=="matched") return rejoin();
       return fail("The room couldn't be opened. Try again later.",nullptr,"unsupported");
+    }
     if (a.flag("ok")!=true || !result || str(*result,"ticket").empty() ||
         (renew && str(*result,"ticket")==str(ticket_,"ticket"))) {
       if (phase_=="matched" || (renew && (codeRoom() || roomLobby_))) {
@@ -1078,14 +1198,23 @@ void Match::ticket(bool renew) {
         active_.engineRelease,guest(),loop_.now(),localAccount_,!guest() && !withoutApp_});
       wipe(findSeed_); wipe(request_);
       std::lock_guard lock(snapshot_);
-      poolFind_=std::move(admitted);
+      if (runningFind_==requestedFind_) poolFind_=std::move(admitted);
       return;
+    }
+    if (codeRoom()) {
+      const auto* player=result->get("player");
+      // A guest's id is new for each request. An account keeps its own.
+      const auto id=player && !guest()?str(*player,"id"):"";
+      if (codeSeat_ && !codeSeat_->player.empty() && !id.empty() && codeSeat_->player!=id)
+        return roomEnded(parse(request_).get("direct")?"The YouGame account changed. Search again.":
+                                                       "Use the same player to rejoin this room.","room_player");
+      if (!codeSeat_ || !id.empty()) codeSeat_=CodeSeat{guest(),id};
     }
     if (guestRoom() && renew && parse(request_).get("room_code")) showRoomCodes(*result);
     if (codeRoom() && !renew) {
       // Never recreate a room or repeat a Direct lookup on reconnect.
       friendRoom_=str(*result,"room");
-      if (!Rooms::validCode(friendRoom_)) return fail("Room not found.",nullptr,"no_room");
+      if (!Rooms::validCode(friendRoom_)) return fail("The room could not be opened.",nullptr,"unsupported");
       if (accountCode()) codeRoom_=friendRoom_;
       if (waitUntil_) {
         auto req=parse(request_);
@@ -1115,7 +1244,7 @@ void Match::ticket(bool renew) {
       if (!inRoom && canProveSeat()) return seat(true);
       seat();
     }
-    connect("");
+    connect(accountCode()?friendRoom_:"");
   },renew?3000:30000);
 }
 // A queue Find makes its match's session key before the ticket and puts the public key on it (omc_session), so the
@@ -1187,11 +1316,14 @@ void Match::portSeats() {
       seat.expiry=r->integer("notAfter",1,9007199254740991LL).value_or(0);
       if (auto v=str(*r,"voucher"); v.size()<=2048) seat.voucher=unhex(v);
     }
+    // The account's own seat is in order, so this PC's clock is what's off. Rooms and the driver need the right time.
+    if (!guest() && seat.verified(profile,pub,index) && (seat.expiry<now || seat.expiry>now+86400))
+      return fail(CLOCK_OFF,nullptr,"clock");
     // A guest broker may already know the site's clock from a previous
     // search. Check the expiry with that offset in guestSeats().
     if (!seat.verified(profile,pub,index) || (!guest() && (seat.expiry<now || seat.expiry>now+86400)) ||
         std::any_of(localSeats_.begin(),localSeats_.end(),[&](const auto& old){return old.player==seat.player;})) {
-      if (randomTeams() && !guest())
+      if ((randomTeams() && !guest()) || signedTeamRoom())
         return fail("Couldn't verify the team player.",nullptr,"search_unavailable");
       auto seed=platform_.random(32);
       OmcSession player(seed); wipe(seed);
@@ -1227,6 +1359,7 @@ void Match::updateSeatRequest() {
       put("omc_pair",Object().str("id",id).str("partner",partner).str("sig",omcBase64(sig)).text());
     }
   } else {
+    if (signedTeamRoom() && parse(target_).flag("room_ready")==true) put("room_ready","true");
     put("omc_major","1"); put("omc_minor",std::to_string(active_.maxMinor));
     put("local_players",std::to_string(active_.seats)); put("omc_seats",rows+"]");
   }
@@ -1338,10 +1471,12 @@ void Match::connect(const std::string& room) {
     if (mode_=="queue" && mesh_ && phase_=="room" &&
         (a.flag("ok")!=true || !r || !r->integer("conn",1,9007199254740991LL))) return meshAbort(false);
     if (a.flag("ok")!=true || !r) {
+      if (phase_=="matched" && set_ && str(a,"code")=="no_ticket") { set_->gone=true; set_->until=loop_.now(); }
       if (phase_=="matched") { platform_.log("YouGame: room socket rejoin refused ("+str(a,"code")+"); trying again"); return rejoin(); }
       return failAnswer("netOpen",a);
     }
     conn_=r->integer("conn",1,9007199254740991LL).value_or(0); pingAt_=loop_.now();
+    if (phase_=="queue") { retryDiffers_=false; queueHeardAt_=pingAt_; } // also bound a missing open event
     if (!conn_ && phase_=="matched") return rejoin();
     if (!conn_) return fail("Couldn't open the match's room.");
     if ((set_ || queueMesh()) && droppedAt_) welcomeUntil_=loop_.now()+5000;
@@ -1352,23 +1487,30 @@ void Match::peerSend(const std::string& k,const std::string& v) { send(conn_,Obj
 void Match::frame(const V& f,bool held) {
   const auto t=str(f,"t"), wire=str(f,"type"), kind=t.empty()? wire:t;
   if (held) {
+    if (awaitingRetry_ && kind=="retry-refused" && str(f,"proposal")==proposal_) return mismatch();
     if (kind!="cancelled" || str(f,"reason")!="didnt-start") return;
     if (f.get("proposal") && str(f,"proposal")!=proposal_) return;
-    if (phase_=="matched" && !withdrawPlacement()) return;
+    const bool differs=(comparing_ || awaitingRetry_) && retryDiffers_ && proposal(proposal_) &&
+      str(f,"proposal")==proposal_ && f.flag("retry_differs")==true && loop_.now()-goAt_<comparisonLimit;
+    if (awaitingRetry_ && !differs) return;
+    if (phase_=="matched" && !differs && !withdrawPlacement()) return;
     if (phase_=="room" && !requeue_) tellMatchFailed("Your opponent couldn't start the match.","peer_no");
     const auto conn=std::exchange(held_,0); proposal_.clear(); requeue_=false;
     // A tournament player waits for the same opponent, and the next go names the same match.
     auto cup=cup_;
-    ++generation_; endRoom(); conn_=conn; pingAt_=loop_.now();
+    ++generation_; endRoom(); conn_=conn; queueHeardAt_=pingAt_=loop_.now();
     if (cup) {
       cup->prior.clear(); cup->status=cup->waiting;
       std::lock_guard lock(snapshot_); cup_=cup;
     }
-    show("queue",cup?searchText_:"Couldn't reach the other player. Searching again...","","",true);
+    show("queue",differs?"Your opponent's game is a different version. Searching again...":
+         cup?searchText_:"Couldn't reach the other player. Searching again...","","",true);
     if (paused_) send(conn_,Object().str("type","pause").text());
     if (!active_.omc1()) seat();
     return;
   }
+  if (phase_=="queue" && !kind.empty()) queueHeardAt_=loop_.now();
+  if (phase_=="queue" && kind=="waiting") retryDiffers_=f.flag("retry_differs")==true;
   if (kind=="notice" && f.str("code")=="unsupported_version" && phase_=="queue" && randomTeams())
     return fail("Update your game to play this mode.",nullptr,"unsupported_version");
   if (kind=="notice" && f.str("code")=="other_version") {
@@ -1380,7 +1522,8 @@ void Match::frame(const V& f,bool held) {
   if (kind=="set-result") return setResult(f);
   if (kind=="room-code" && codeRoom() && f.flag("expired")==true) {
     std::lock_guard lock(snapshot_);
-    openAlias_.clear();
+    roomOpen_=false; openAlias_.clear();
+    if (openRoom_==hostedRoom_) { hostedRoom_.clear(); hostedAlias_.clear(); }
     roomStatus_=",\"room\":"+json::quote(openRoom_);
     return;
   }
@@ -1400,10 +1543,19 @@ void Match::frame(const V& f,bool held) {
     closeConn(conn_);
     return fail("The host closed the room.",nullptr,"room_closed");
   }
+  if (codeRoom() && !active_.omc1() && !peer_.empty()) {
+    const auto* player=f.get("player");
+    if ((kind=="leave" && player && str(*player,"id")==peer_ && str(f,"reason")=="left") ||
+        (kind=="roomClosed" && str(f,"reason")=="host_left")) {
+      // Kept until the next Find, as the game may ask only after its link has ended.
+      std::lock_guard lock(snapshot_);
+      roomLeft_=peerName_.empty()?"The other player":peerName_;
+    }
+  }
   if (codeRoom() && kind=="roomClosed") {
     // A host that left may come back to the same code (a rematch). One that closed the room won't.
     const bool left=str(f,"reason")=="host_left";
-    if (!left) roomClosed_=true;
+    if (!left) { roomClosed_=true; hostedRoom_.clear(); hostedAlias_.clear(); }
     return roomEnded(left?"The host left the room.":"The host closed the room.","room_closed");
   }
   if (codeRoom() && (kind=="error" || kind=="command-error") && !str(f,"error").empty()) connError_=str(f,"error"); // a 4003 follows
@@ -1425,10 +1577,35 @@ void Match::frame(const V& f,bool held) {
       flushSet();
     }
   }
+  if (kind=="welcome" && codeRoom()) {
+    // The server may restore an older seat id. Check this socket's own
+    // roster and host, not the name or account from the ticket.
+    const auto* room=f.get("room");
+    const auto* roster=f.get("players");
+    const auto self=str(f,"me");
+    const bool seated=room && roster && !self.empty() && room->str("queue")=="private" &&
+        room->str("code")==friendRoom_ &&
+        std::any_of(roster->array.begin(),roster->array.end(),[&](const V& seat){
+          return seat.str("id")==self && seat.flag("away")!=true;
+        });
+    const bool teams=signedTeamRoom();
+    if (teams) {
+      if (!seated || !f.get("participants") || f.get("participants")->array.empty()) return meshAbort(true);
+      // Validate the room size, mode and seat map before exposing a host code.
+      meshFrame(f,kind);
+      if (!hosted_) return;
+    }
+    if (seated && self==str(f,"host")) {
+      std::lock_guard lock(snapshot_);
+      if (creatingRoom_ && runningFind_==requestedFind_ && openRoom_==friendRoom_ && !openAlias_.empty())
+        roomOpen_=true;
+    }
+    if (teams) return;
+  }
   if (phase_=="queue" && kind=="proposal") {
     const auto p=str(f,"id"); if (!proposal(p)) return;
-    // Held (the game's own matchmaker has a proposal of its own): rooms answered this one with our pause
-    // (queue-accept.ts), and a decline would end the search, so it is left alone.
+    // Held (the game's own matchmaker has a proposal of its own): rooms answered this one with our pause,
+    // and a decline would end the search, so it is left alone.
     if (paused_ || (!accepted_.empty() && (!resumeUntil_ || accepted_==p))) return;
     // A different proposal on the replacement socket supersedes the
     // replay window. A late go for the previous id can no longer start.
@@ -1534,6 +1711,7 @@ void Match::players(const V& f) {
   std::string peerId,peerName; const auto* ps=f.get("players");
   if (ps) for (const auto& p:ps->array) { auto id=str(p,"id"); if (!id.empty() && id!=me_ && peerId.empty()) { peerId=id; peerName=str(p,"name"); } }
   peerName_=peerName; // the room's name for the opponent: the matched status's "opponent" ("" when the room names none)
+  if (!peerId.empty() && peerId!=peer_) { std::lock_guard lock(snapshot_); roomLeft_.clear(); }
   if (peerId==peer_) return;
   if (!peerId.empty()) { stopPreparing(true); preparingSince_=0; }
   // A new opponent gets a new session: never reuse the secret agreed with the last one.
@@ -1570,7 +1748,7 @@ void Match::preparing(const V& p) {
   show("room",name+" is getting the game"+(percent?", "+std::to_string(*percent)+"%":"..."));
 }
 void Match::failAnswer(const std::string& type,const V& a) {
-  retryAfter_=int(a.integer("retryAfter",1,86400).value_or(0));
+  retryAfter_=ticketDelay(a);
   if (cupSet()) {
     const auto code=str(a,"code");
     if (code=="cup_account" && !guest() && !accountName().empty())
@@ -1645,8 +1823,43 @@ void Match::openLink() {
   });
 }
 void Match::settle(bool up) { myLink_=up?"yes":"no"; peerSend("link",myLink_); start(); }
+// The driver needs transport to compare copies. Defer only the start report,
+// never the relay packets or capability negotiation.
+void Match::roomFrame(const std::string& data) {
+  if (comparing_ && data.rfind("{\"t\":\"carrier\"",0)==0) pendingCarrier_=data;
+  else send(conn_,data);
+}
+bool Match::compared(int64_t id,bool compatible) {
+  std::lock_guard lock(snapshot_);
+  if (id<=0 || id!=comparisonId_ || runningFind_!=requestedFind_ || !handed_ || !current_ || current_->finished) return false;
+  comparisonId_=0;
+  loop_.post([this,link=current_,compatible]{
+    { std::lock_guard lock(snapshot_); if (runningFind_!=requestedFind_ || current_!=link) return; }
+    if (comparing_) comparisonResult(compatible);
+  });
+  return true;
+}
+void Match::mismatch() {
+  fail("Your opponent's game is a different version.",nullptr,"build_mismatch");
+}
+void Match::comparisonResult(bool compatible) {
+  comparing_=false;
+  if (compatible) {
+    if (!pendingCarrier_.empty()) send(conn_,std::exchange(pendingCarrier_,{}));
+    return;
+  }
+  if (!retryDiffers_ || mode_!="queue" || !held_ || !proposal(proposal_) ||
+      receiptSeen_ || loop_.now()-goAt_>=comparisonLimit) return mismatch();
+  send(held_,Object().str("type","didnt-start").str("proposal",proposal_).str("reason","differs").text());
+  ++generation_;
+  endRoom();
+  awaitingRetry_=true;
+  show("waiting","Your opponent's game is a different version. Waiting for the queue...");
+}
 void Match::start() {
   if (phase_!="room" || !ready_ || myLink_.empty() || peerLink_.empty() || seatRequest_) return;
+  comparing_=!cupSet() && !active_.omc1() && active_.selected.players==2 &&
+             parse(target_).flag("compare_before_play")==true;
   const bool mine=current_ && myLink_=="yes";
   if (!mine || peerLink_!="yes") {
     // No direct link on one side or both: the room carries the match when both copies and the room can.
@@ -1663,7 +1876,7 @@ void Match::start() {
   } else {
     if (rr_) omc_rr_start(rr_,OMC_RR_YES,OMC_RR_YES,nullptr,nullptr); // the room's carrier report: direct
     // libomc reports only to a room that relays. The room wants to hear of a direct link either way.
-    if (!roomCarries_ && conn_) send(conn_,Object().str("t","carrier").str("c","direct").text());
+    if (!roomCarries_ && conn_) roomFrame(Object().str("t","carrier").str("c","direct").text());
   }
   auto bytes=ticketBytes();
   resultKey_=sessionSeed_.size()==32?OmcSession(sessionSeed_).publicKey():std::string{};
@@ -1673,9 +1886,12 @@ void Match::start() {
   if (!config_.dataDir.empty()) for (auto& f:platform_.listFiles(utf8(utf8Path(config_.dataDir)/"Receipts"),".receipt")) before_.insert(std::move(f));
   // Publish phase, ticket and link handoff together: the frame thread can call link immediately.
   std::lock_guard lock(snapshot_);
+  if (runningFind_!=requestedFind_) { wipe(bytes); return; }
   current_->silent=active_.peerFault==MatchConfig::PeerFault::Silent;
+  static std::atomic<int64_t> nextComparison{0};
+  if (comparing_) comparisonId_=++nextComparison;
   shownPhase_=phase_="matched"; opponent_=peerName_; text_="Match ready."; ++shown_;
-  matchedGuestRoom_=guestRoom();
+  matchedRoomIdentity_=codeRoom()?(guest()?"guest":withoutApp_?"library":"app"):""; matchedAccount_=str(ticket_,"account");
   status_=matchedStatus();
   wipe(output_); output_=bytes; wipe(bytes); handed_=false; failed_=false; taken_=false;
 }
@@ -1696,7 +1912,7 @@ std::string Match::ticketBytes() const {
   put("OMC_TICKET_ID",capped(room_.empty()?friendRoom_:room_,256));
   // Guest POSTs return a random queue id. The signed-in host gets the ticket's
   // queue name instead, and the driver's default mode must agree on both ends.
-  put("OMC_MODE",guestRoom()?"private":capped(str(ticket_,"queue").empty()?mode_:str(ticket_,"queue"),256));
+  put("OMC_MODE",codeRoom()?"private":capped(str(ticket_,"queue").empty()?mode_:str(ticket_,"queue"),256));
   put("OMC_SEATS",std::to_string(active_.seats));
   if (unhex(active_.fingerprint).size()==32) put("OMC_FINGERPRINT",lower(active_.fingerprint)); // the same case as OMC_EQUIV's tags
   if (active_.engineRelease) put("OMC_ENGINE_RELEASE",*active_.engineRelease);
@@ -1837,7 +2053,7 @@ bool Match::flushSet(bool leaving) {
   {
     std::lock_guard lock(snapshot_);
     if (loop_.now()>=set_->until) {
-      if (cup_ && !set_->final) {
+      if (!set_->final && (cup_ || (set_->gone && !set_->abort))) {
         set_->lost=true;
         setResult_.clear(); // a "pending" that nothing can follow
       }
@@ -1875,6 +2091,7 @@ void Match::detachSet() {
   d->giveUpAt=set_->until; d->goneAt=set_->goneAt;
   d->frame=setFrame(d->id,set_->games);
   d->accepted=set_->accepted; d->cup=cup_.has_value(); d->organizer=set_->organizer;
+  d->guest=guest(); d->kept=set_->kept;
   // Find may arrive between a foreground rejoin request and its answer.
   // Transfer that open too, before cancel invalidates its callback.
   if (!conn_ && droppedAt_) for (auto& entry:pending_) {
@@ -1898,11 +2115,33 @@ void Match::detachSet() {
   over(true);
 }
 
-bool Match::setGone(const V& close,int64_t& since) const {
+bool Match::setGone(const V& close,int64_t& since,bool kept) const {
   const auto status=close.integer("refused",400,599).value_or(0);
   if (status!=401 && status!=404) return false;
+  // No fresh ticket can follow once the sign-in ended, so a refused one is final.
+  if (kept && status==401) return true;
   if (!since) since=loop_.now();
   return loop_.now()-since>=10000;
+}
+std::vector<Rooms::Seat> Match::sets() const {
+  std::vector<Rooms::Seat> out;
+  for (const auto& d:deliveries_) if (!d->done && !d->guest) out.push_back({d->ticket,d->room});
+  if (set_ && !guest() && !room_.empty() && loop_.now()<set_->until) out.push_back({str(ticket_,"ticket"),room_});
+  return out;
+}
+// Nothing can bring this report to its room any more. Say so unless the player has started something else.
+void Match::deliveryLost(SetDelivery& d) {
+  if (d.done) return;
+  d.done=true;
+  if (d.organizer) return;
+  platform_.log("YouGame: a set's room is gone; its report couldn't be delivered");
+  {
+    std::lock_guard lock(snapshot_);
+    if (phase_!="idle" || failed_ || d.left!=requestedFind_) return;
+    setResult_.clear();
+  }
+  const char* text=d.cup?CUP_GONE:SET_GONE;
+  show("idle",text,text,d.cup?"cup_over":"set_lost");
 }
 void Match::pumpDeliveries() {
   if (deliveries_.empty()) return;
@@ -1948,6 +2187,7 @@ void Match::deliveryOpened(const std::shared_ptr<SetDelivery>& next,const V& a) 
   if (next->done || loop_.now()>=next->giveUpAt) return closeSocket(c,next->route==Broker::Local);
   next->conn=c;
   next->until=loop_.now()+5000;
+  if (!c && str(a,"code")=="no_ticket") return deliveryLost(*next);
   if (!c) {
     next->retryAt=loop_.now()+next->delay;
     next->delay=std::min(60000,next->delay*2);
@@ -1962,7 +2202,8 @@ bool Match::deliveryEvent(const V& push,Broker source) {
     if (d.conn!=*c || (source!=Broker::Current && source!=d.route)) continue;
     if (push.str("event")=="close") {
       d.conn=0;
-      if (setGone(push,d.goneAt) || (d.organizer && d.sent)) d.done=true;
+      if (d.organizer && d.sent) d.done=true;
+      else if (setGone(push,d.goneAt,d.kept)) deliveryLost(d);
       d.retryAt=loop_.now()+d.delay;
       d.delay=std::min(60000,d.delay*2);
     } else if (push.str("event")=="message" && !d.done) {
@@ -2003,7 +2244,7 @@ void Match::setResult(const V& f) {
     out.raw("games",dump(*games));
   }
   std::lock_guard lock(snapshot_);
-  setResult_=out.text();
+  if (runningFind_==requestedFind_) setResult_=out.text();
   set_->accepted=true;
   set_->final=status!="pending"; set_->organizer=status=="organizer";
 }
@@ -2012,14 +2253,22 @@ bool Match::matchLost() const {
   std::lock_guard lock(snapshot_);
   return set_ && set_->lost && runningFind_==requestedFind_;
 }
-void Match::leave(bool cancelSearch) {
-  if (flushSet(true) && cancelSearch) return detachSet();
-  if (!cancelSearch) return over();
-  cancel();
+void Match::leave(bool cancelSearch,uint64_t request) {
+  // A posted Cancel may precede another Find. It must never claim that Find's id.
+  if (request && request<=runningFind_) return;
+  if (flushSet(true) && cancelSearch) {
+    detachSet();
+    std::lock_guard lock(snapshot_);
+    deliveries_.back()->left=request?request:runningFind_;
+  }
+  else if (!cancelSearch) return over();
+  else cancel();
+  if (request) { std::lock_guard lock(snapshot_); runningFind_=request; }
 }
 void Match::endRoom() {
+  comparing_=awaitingRetry_=false; pendingCarrier_.clear();
   if (!resultKey_.empty()) lastResultKey_=resultKey_;
-  focusUntil_=0;
+  focusUntil_=0; codeSeat_.reset();
   signedTicket_.clear(); resultKey_.clear(); waitingProposal_.reset();
   if (seatRequest_) pending_.erase(std::exchange(seatRequest_,0));
   meshEnd();
@@ -2033,7 +2282,7 @@ void Match::endRoom() {
   set_.reset(); cup_.reset(); welcomeUntil_=0; setWelcomed_=finishingSet_=false;
   interrupted_.reset();
   roomLobby_=false; lobbyStatus_.clear(); roomError_.clear(); pairStatus_.clear();
-  roomStatus_.clear(); openAlias_.clear(); waitUntil_=0; directUntil_=0; directRetries_=0; codeSearch_=false;
+  creatingRoom_=false; roomStatus_.clear(); openAlias_.clear(); waitUntil_=0; directUntil_=0; directRetries_=0; codeSearch_=false;
 }
 void Match::cancel() {
   // Invalidate callbacks first, including a late netOpen/directOpen (line closes their resources).
@@ -2041,6 +2290,7 @@ void Match::cancel() {
   endRoom(); closeHeld(); finding_=signing_=requeue_=paused_=false; resumeUntil_=0; accepted_.clear();
   localSeats_.clear(); guestSkew_=0; receiptSeen_=false; voucher_.clear(); ticket_=V{}; wipe(request_); wipe(findSeed_);
   localAccount_=automatic_=allowGuest_=active_.guest=false;
+  queueReconnects_=0; retryDiffers_=false;
   accountRetry_=0;
   // A consumer can cancel after FAILED before reading status(). Keep the reason until Find.
   { std::lock_guard lock(snapshot_); if (failed_) { phase_="idle"; return; } }
@@ -2053,6 +2303,7 @@ void Match::hold(bool paused) {
   if (phase_=="queue" && conn_) send(conn_,Object().str("type",paused? "pause":"resume").text());
 }
 void Match::over(bool closing) {
+  if (!closing && awaitingRetry_) return;
   if (!closing && roomLobby_ && phase_=="room" && droppedAt_) return;
   if (!closing && hosted_ && (hosted_->reportUntil || (roomLobby_ && !hosted_->committed))) return;
   // File-based drivers already left durable receipts. Never enumerate a
@@ -2074,7 +2325,8 @@ void Match::over(bool closing) {
   if (!closing && !set_ && phase_=="matched" && !receiptSeen_ && held_ && proposal(proposal_) && loop_.now()-goAt_<90000)
     send(held_,Object().str("type","didnt-start").str("proposal",proposal_).text());
   const auto played=phase_=="matched" && codeRoom() && !roomClosed_?roomLower(friendRoom_):std::string{};
-  if (matchLost()) return fail("This match has ended. Check your bracket.",nullptr,"cup_over");
+  lastCodeSeat_=played.empty()?std::nullopt:codeSeat_;
+  if (matchLost()) return cup_?fail(CUP_GONE,nullptr,"cup_over"):fail(SET_GONE,nullptr,"set_lost");
   cancel();
   lastRoom_=played; lastRoomAt_=loop_.now();
 }
@@ -2103,8 +2355,11 @@ bool Match::retryDirect(const V& event) {
   // connection before retrying the original codes with a fresh Find key.
   const auto deadline=directUntil_;
   const int attempt=directRetries_+1;
+  const bool coded=codeSearch_;
+  auto seat=codeSeat_; // the search goes on as the same player
   ++generation_;
   endRoom();
+  codeSearch_=coded; codeSeat_=std::move(seat);
   directUntil_=waitUntil_=deadline;
   directRetries_=attempt;
   // Admission replaced the typed codes with a long room id for rejoin.
@@ -2145,6 +2400,20 @@ void Match::searchExpired() {
   busyAt_=loop_.now()+5000;
   show("queue",searchText_);
 }
+void Match::reconnectQueue(bool silent) {
+  // A transport loss is not a cancellation. Retire the id before a late close or go.
+  closeConn(conn_);
+  waitingProposal_.reset();
+  if (queueReconnects_>=2)
+    return fail("Lost the connection to the queue. Search again.",nullptr,"unreachable");
+  ++queueReconnects_;
+  if (!accepted_.empty() && !resumeUntil_) resumeUntil_=loop_.now()+60000;
+  show("queue","Reconnecting to the queue...");
+  // Keep the original ticket and seat while they are fresh. For an old ticket
+  // use the same renewal path as an unexpected close, still on this Find.
+  if (silent && loop_.now()-ticketAt_<180000) return connect("");
+  ticket();
+}
 void Match::searchAgain() { show("queue","Couldn't reach the other player. Searching again..."); ticket(); }
 void Match::failMatch(const std::string& message,bool ours,const char* reason) {
   if (active_.omc1() && mesh_ && mode_!="queue") return meshAbort(false);
@@ -2158,6 +2427,7 @@ void Match::failMatch(const std::string& message,bool ours,const char* reason) {
   else { closeHeld(); searchAgain(); }
 }
 void Match::rejoin() {
+  { std::lock_guard lock(snapshot_); roomOpen_=false; }
   // Try on the next tick, then back off while the direct link keeps its 20 s grace.
   const auto now=loop_.now();
   if (!droppedAt_) droppedAt_=now;
@@ -2229,7 +2499,8 @@ bool Match::line(const std::string& line,Broker source) {
       if (p.type=="netOpen") connections_.insert(r->integer("conn",1,9007199254740991LL).value_or(0));
       if (p.type=="directOpen") linkIds_.insert(r->integer("link",1,65535).value_or(0));
     }
-    if (p.generation!=generation_ && !p.always) {
+    // A reset can arrive before the loop retires this generation.
+    if (!p.always && (p.generation!=generation_ || !currentFind())) {
       if (v.flag("ok")==true) if (const auto* r=v.get("result")) {
         if (p.type=="netOpen") closeSocket(r->integer("conn",1,9007199254740991LL).value_or(0),p.local);
         if (p.type=="directOpen") closeDirect(r->integer("link",1,65535).value_or(0),p.local);
@@ -2242,13 +2513,24 @@ bool Match::line(const std::string& line,Broker source) {
   const auto* push=v.get("push"); if (!push) return false;
   const auto type=str(*push,"type");
   if (type=="join" && !str(*push,"room").empty()) {
+    if (holdInvite(*push)) return false;
     joinedHello_=true;
-    find("room",config_.roomTarget(*push));
+    // A join push is a new action. Reserve its own id even if a previous Find
+    // or Cancel has reset the snapshot but has not run on Loop yet. A hello
+    // reply, by contrast, remains part of the search that requested it.
+    const auto target=config_.roomTarget(*push);
+    if (sameRoom("room",target)) return false;
+    const auto request=resetSnapshot(true);
+    find("room",target,MatchConfig::read(target,config_),request);
     if (finding_) focusUntil_=loop_.now()+10000;
     return false;
   }
   if (type=="roomPreparing") { preparing(*push); return false; }
   if ((type=="signedOut" || type=="signedIn") && !guest()) forgetPlayer();
+  if (type=="signedOut" && source!=Broker::App) {
+    if (set_ && !guest()) set_->kept=true;
+    for (const auto& d:deliveries_) if (!d->guest) d->kept=true;
+  }
   if (type=="signedOut" && withoutApp_ && !guest() && !finding_ && phase_!="idle" && phase_!="matched" &&
       source!=Broker::App) fail("Sign in to YouGame to play online.",nullptr,"signedOut");
   // The app answered hello before its page knew the player, and says who it is now. Never for a Find on this
@@ -2256,6 +2538,8 @@ bool Match::line(const std::string& line,Broker source) {
   if (type=="playerArrived" && !guest() && (source!=Broker::App || !localBroker()))
     if (const auto* r=push->get("result")) readPlayer(*r);
   if (type=="signedIn" && signing_) { signing_=false; show("queue",searchText_); hello(); ticket(); }
+  if (type=="signInCancelled" && signing_) cancel();
+  if (type=="signInCancelled" && signing_) cancel();
   if ((type=="signInFailed" || type=="signInExpired") && signing_) fail("Couldn't sign in. Try again.");
   if (type=="net" && !deliveries_.empty() && deliveryEvent(*push,source)) return true;
   // A close from the other broker may reuse the current connection number.
@@ -2275,7 +2559,7 @@ bool Match::line(const std::string& line,Broker source) {
         else if (phase_=="room" && (!relay || myLink_=="yes"))
           failMatch("The match's link closed.",true,linkClose_=="room_closed"?"room_closed":
                     linkClose_=="peer_left"?"peer_no":linkClose_=="peer_silent"?"peer_silent":"link_no");
-        else if (phase_=="matched" && !receiptSeen_) {
+        else if (phase_=="matched" && !receiptSeen_ && !comparing_) {
           if (withdrawPlacement()) failMatch("The match's link closed.",true,"link_no");
           else if (!set_ && held_ && proposal(proposal_) && loop_.now()-goAt_<90000) {
             send(held_,Object().str("type","didnt-start").str("proposal",proposal_).text());
@@ -2297,7 +2581,11 @@ bool Match::line(const std::string& line,Broker source) {
       const int r=omc_rr_frame(rr_,data.data(),data.size());
       if (r==OMC_RR_TAKEN) return true;
       // The other player left a relayed match: its link stops, and the driver ends the match as on a lost peer.
-      if (r==OMC_RR_PEER_LEFT) { omc_rr_end(rr_); return true; }
+      if (r==OMC_RR_PEER_LEFT) {
+        omc_rr_end(rr_);
+        if (codeRoom()) frame(parse(data));
+        return true;
+      }
     }
     frame(parse(data),c==held_);
   }
@@ -2305,7 +2593,10 @@ bool Match::line(const std::string& line,Broker source) {
     pingAt_=loop_.now();
     // A search pings at once and then every 5 s, so rooms knows its pace from the start and leaves a search whose socket
     // died without its close out of proposals (a few seconds offline right after it joined included).
-    if (phase_=="queue") show("queue",text_,"","",true);
+    if (phase_=="queue") {
+      queueHeardAt_=pingAt_;
+      show("queue",queueReconnects_?searchText_:text_,"","",true);
+    }
     if (phase_=="queue" && paused_) send(conn_,Object().str("type","pause").text());
     if (phase_=="queue") send(conn_,Object().str("t","ping").num("at",pingAt_-ticketAt_).text());
   }
@@ -2314,8 +2605,10 @@ bool Match::line(const std::string& line,Broker source) {
     if (!str(*push,"code").empty()) connErrorCode_=str(*push,"code");
   }
   else if (event=="close") {
+    if (c==held_ && awaitingRetry_) { held_=0; mismatch(); return true; }
     if (c==held_) { held_=0; proposal_.clear(); if (std::exchange(requeue_,false)) searchAgain(); }
     else {
+      { std::lock_guard lock(snapshot_); roomOpen_=false; }
       conn_=0; waitingProposal_.reset();
       if (mesh_ && roomLobby_ && hosted_ && hosted_->committed) {
         // A quick replacement can beat the old socket's close at Rooms.
@@ -2350,7 +2643,7 @@ bool Match::line(const std::string& line,Broker source) {
       }
       if (phase_=="matched" && current_) {
         // The set ended while we were away. The next tick stops, and a running match keeps its link.
-        if (set_ && setGone(*push,set_->goneAt)) set_->until=loop_.now();
+        if (set_ && setGone(*push,set_->goneAt,set_->kept)) { set_->gone=true; set_->until=loop_.now(); }
         if (!droppedAt_) platform_.log("YouGame: room socket closed (code "+std::to_string(push->integer("code",0,65535).value_or(0))+(set_?"); rejoining the set":"); requesting a fresh ticket"));
         rejoin();
       }
@@ -2362,9 +2655,7 @@ bool Match::line(const std::string& line,Broker source) {
                (!randomTeams() || str(*push,"reason")=="search_expired"))
         searchExpired();
       else if (phase_=="queue" && push->integer("code",0,65535)==1006 && (!accepted_.empty() || loop_.now()-ticketAt_>10000)) {
-        // A cancellation may go to the lost socket. Hold through rooms' 60 s replay window.
-        if (!accepted_.empty() && !resumeUntil_) resumeUntil_=loop_.now()+60000;
-        searchAgain();
+        reconnectQueue(false);
       }
       else if (phase_=="room") failMatch(connError_.empty()?"The match's room closed.":connError_,true,"room_closed");
       else fail(connError_.empty()?"Couldn't reach YouGame. Check your connection.":connError_,nullptr,connErrorCode_);
@@ -2418,7 +2709,13 @@ void Match::tick() {
   } else if (finding_ && now-helloAt_>=5000) {
     if (helloTries_<6) hello(); else fail(active_.slug.empty()?NO_SLUG:ONLINE_UNAVAILABLE,nullptr,active_.slug.empty()?"bad_options":"unreachable");
   }
+  // Four missed five-second pings leave time for the server's one-minute replay window.
+  if (conn_ && mode_=="queue" && phase_=="queue" && now-queueHeardAt_>=20000)
+    return reconnectQueue(true);
   if (conn_ && now-pingAt_>=5000) { pingAt_=now; send(conn_,Object().str("t","ping").num("at",phase_=="queue"?now-ticketAt_:0).text()); }
+  if (awaitingRetry_ && now-goAt_>=comparisonLimit) return mismatch();
+  if (comparing_ && held_ && now-goAt_>=comparisonLimit)
+    return fail("The game comparison timed out. Search again.",nullptr,"timeout");
   if (held_ && now-heldPingAt_>=15000) { heldPingAt_=now; send(held_,Object().str("t","ping").num("at",now-goAt_).text()); }
   if (held_ && now-goAt_>100000) closeHeld();
   if (requeue_ && now-requeueAt_>=5000) { requeue_=false; closeHeld(); searchAgain(); }
@@ -2503,14 +2800,15 @@ void Match::tick() {
 }
 std::string Match::matchedStatus(const char* error) const {
   auto status=Object().str("phase","matched").flag("queued",false).str("text","Match ready.").str("opponent",opponent_);
-  if (matchedGuestRoom_) status.str("identity","guest");
+  if (!matchedRoomIdentity_.empty()) status.str("identity",matchedRoomIdentity_);
+  if (!matchedAccount_.empty()) status.str("account",matchedAccount_);
   if (error) status.str("error",error).str("code","other");
   return status.text();
 }
 int Match::take(void* out,size_t cap) {
   std::lock_guard lock(snapshot_);
   if (failed_) return -1;
-  if (output_.empty() || !handed_) return 0; // link must reach the driver before it can consume a ticket
+  if (runningFind_!=requestedFind_ || output_.empty() || !handed_) return 0; // link must reach the driver before it can consume a ticket
   if (!out || cap<output_.size()) {
     status_=matchedStatus("The match ticket buffer is too small; use a larger buffer.");
     return -2; // keep it for a larger buffer
@@ -2519,9 +2817,14 @@ int Match::take(void* out,size_t cap) {
 }
 int Match::status(char* out,size_t cap) const {
   std::lock_guard lock(snapshot_);
-  std::string extra;
+  const bool welcomed=runningFind_==requestedFind_ && creatingRoom_ && roomOpen_;
+  std::string extra=welcomed?",\"room_welcomed\":true":",\"room_welcomed\":false";
   if (runningFind_==requestedFind_) {
     extra+=roomStatus_;
+    if (!roomLeft_.empty()) extra+=",\"room_left\":"+json::quote(roomLeft_);
+    if (!heldInvite_.empty()) extra+=",\"invite\":"+heldInvite_;
+    if (comparisonId_) extra+=",\"comparison_id\":"+std::to_string(comparisonId_);
+    if (welcomed) extra+=",\"room_code\":"+json::quote(upperCode(openAlias_));
     if (otherVersion_) extra+=",\"other_version\":"+std::to_string(otherVersion_);
     if (!lobbyStatus_.empty()) extra+=",\"lobby\":"+lobbyStatus_;
     if (!roomError_.empty()) extra+=",\"room_error\":"+json::quote(roomError_);
@@ -2539,7 +2842,7 @@ int Match::status(char* out,size_t cap) const {
 }
 int Match::link(void* out) {
   std::lock_guard lock(snapshot_);
-  if (!out || !current_ || handed_ || phase_!="matched") return 0;
+  if (runningFind_!=requestedFind_ || !out || !current_ || handed_ || phase_!="matched") return 0;
   const auto calls=current_->give(); std::memcpy(out,&calls,sizeof calls); handed_=true; given_=current_; return 1;
 }
 int Match::next(std::string& phase,std::string& text,void* link,std::string& ticket,size_t max) {
@@ -2548,6 +2851,7 @@ int Match::next(std::string& phase,std::string& text,void* link,std::string& tic
   phase=shownPhase_; text=text_;
   const bool changed=shown_!=seen_; seen_=shown_;
   if (failed_) return changed?3:0;
+  if (runningFind_!=requestedFind_) return changed?1:0;
   if (link && current_ && !handed_ && phase_=="matched" && output_.size()>max) {
     wipe(output_); failed_=true; text_="The match ticket is too large for this game."; ++shown_; // never a silent hang
     status_=Object().str("phase",phase_).flag("queued",false).str("text",text_).str("error",text_).str("code","other").text();

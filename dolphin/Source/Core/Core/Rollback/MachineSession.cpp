@@ -3667,7 +3667,8 @@ void MapRoomPort()
   if (port == 0 || !Config::Get(Config::ONLINE_UPNP))
     return;
   ENetAddress mm{};
-  if (enet_address_set_host(&mm, Config::GetMatchmakingHost().c_str()) != 0 ||
+  const std::string server = Config::GetMatchmakingHost();
+  if (server.empty() || enet_address_set_host(&mm, server.c_str()) != 0 ||
       reinterpret_cast<const u8*>(&mm.host)[0] == 127)
   {
     return;

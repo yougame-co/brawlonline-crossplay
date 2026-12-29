@@ -52,13 +52,15 @@ static void late_reply(void *to, const char *line, size_t len) {
   (void)to; (void)line; (void)len;
   assert(0 && "the caller detached during close");
 }
-static void bounded_close(void) {
+/* settle: ms before the close, so it finds the loop inside the stalled hello. */
+static void bounded_close(int settle) {
   const yg_host *h = yg_online_host();
   const char hello[] = "yg {\"id\":1,\"type\":\"hello\",\"game\":\"stall-loop\"}";
   struct timespec begin, end;
   int i;
   assert(h && h->open(h->ctx, 1, late_reply, NULL));
   assert(h->write(h->ctx, hello, strlen(hello)));
+  poll(NULL, 0, settle);
   clock_gettime(CLOCK_MONOTONIC, &begin);
   h->close(h->ctx);
   clock_gettime(CLOCK_MONOTONIC, &end);
@@ -67,8 +69,41 @@ static void bounded_close(void) {
   assert(i < 150);
   h->close(h->ctx);
 }
+static void fresh_and_approval(void) {
+  yg_config cfg;
+  yg__out *out;
+  memset(&cfg, 0, sizeof cfg);
+  setenv("YOUGAME_AGENT_TEST", "1", 1);
+  setenv("YOUGAME_AGENT_FRESH", "1", 1);
+  setenv("YOUGAME_STDIO", "1", 1);
+  assert(yg_init(&cfg) == 0 && !YG__FINDS_APP && !yg__g.started_by_app && !yg__g.thread_up);
+  /* Capture the outgoing fields in memory without a real app or a writer thread. */
+  yg__g.transport = YG_TRANSPORT_LOCAL;
+  yg__g.local_state = YG__CONNECTED;
+  yg__g.hello_done = 1;
+  assert(yg_friends_add("bo", NULL, NULL));
+  assert(yg_friends_accept("bo", NULL, NULL));
+  assert(yg_friends_add_with_approval("bo", 0, NULL, NULL));
+  assert(yg_friends_accept_with_approval("bo", 2, NULL, NULL));
+  assert(yg_friends_add_with_approval("bo", 1, NULL, NULL));
+  assert(yg_friends_accept_with_approval("bo", 1, NULL, NULL));
+  for (int i = 0; i < 6; ++i) {
+    out = yg__take_out();
+    assert(out && strstr(out->line, i % 2 ? "\"action\":\"accept\"" : "\"action\":\"add\""));
+    if (i < 2) assert(!strstr(out->line, "\"approved\""));
+    else assert(strstr(out->line, i < 4 ? "\"approved\":false" : "\"approved\":true"));
+    free(out->line);
+    free(out);
+  }
+  yg_shutdown();
+  unsetenv("YOUGAME_AGENT_FRESH");
+  unsetenv("YOUGAME_AGENT_TEST");
+  unsetenv("YOUGAME_STDIO");
+}
 int main(void) {
-  bounded_close();
+  fresh_and_approval();
+  bounded_close(0);
+  bounded_close(50);
   int to_game[2], from_game[2];
   char line[8192];
   yg_config c;
@@ -88,7 +123,14 @@ int main(void) {
   assert(yg_init(&c) == 0 && yg_transport_kind() == YG_TRANSPORT_STDIO);
   assert(peer(line, sizeof line, 2000) && strstr(line, "\"id\":1,\"type\":\"hello\""));
   say("yg {\"re\":1,\"ok\":true,\"result\":{\"game\":{\"id\":\"g\",\"slug\":\"relay-test\"},\"player\":{\"id\":\"p\",\"name\":\"Ada\"},"
-      "\"netBroker\":{\"mode\":\"internet\"}}}\n");
+      "\"netBroker\":{\"mode\":\"internet\"},\"omcCupCode\":\"KFQBTX\"}}\n");
+  { /* the match page's code, before any Find, once */
+    char code[13] = "";
+    int i;
+    for (i = 0; i < 200 && !yg_online_cup_code(code); ++i) { yg_update(); poll(NULL, 0, 10); }
+    assert(i < 200 && !strcmp(code, "KFQBTX"));
+    assert(!yg_online_cup_code(code) && !code[0]);
+  }
 
   m->find(YG_MATCH_MODE_QUEUE, "{\"slug\":\"relay-test\",\"staging\":true}");
   /* The library never says hello to the app (the page would take it as the game starting over): it reads

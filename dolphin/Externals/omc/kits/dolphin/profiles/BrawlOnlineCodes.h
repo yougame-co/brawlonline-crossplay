@@ -109,7 +109,15 @@ public:
   {
     std::lock_guard lock(mutex_);
     generation_ = generation;
-    line_ = code == "code_required" ? "Open your connect code first." : BuildRefusal(code);
+    asking_ = code == "choose_opponent_game";
+    line_ = code == "code_required" ? "Open your connect code first." :
+            code == "direct_sign_in" ? "One of you has to sign in to YouGame first." : BuildRefusal(code);
+  }
+
+  bool Asking(uint64_t generation)
+  {
+    std::lock_guard lock(mutex_);
+    return generation && generation == generation_ && asking_;
   }
 
   void Apply(uint64_t generation, Online::Client::MatchState& state)
@@ -124,6 +132,7 @@ public:
 private:
   std::mutex mutex_;
   uint64_t generation_ = 0;
+  bool asking_ = false;
   const char* line_ = nullptr;
 };
 inline DirectRefusal direct_refusal;
@@ -164,6 +173,31 @@ inline std::string PlainRoomNotice(std::string_view text)
 // A refused host always reads one line, also when YouGame's own words can't be shown.
 inline constexpr const char* HostRefused = "The room couldn't be opened. Try again.";
 
+// Local creates stay on the room screen. Holding B returns to the highlighted
+// Create Room button. A here already edits seats and teams.
+inline const char* HostRefusal(std::string_view reason)
+{
+  if (reason == "room_code_taken")
+    return "Those letters are taken - hold B to go back.";
+  if (reason == "room_host_disabled")
+    return "Hosting is off right now - hold B to go back.";
+  if (reason == "room_host_unavailable")
+    return "This version can't host - hold B to go back.";
+  if (reason == "account_required")
+    return "Sign in to YouGame to host - hold B to go back.";
+  if (reason == "missing_fingerprint")
+    return "Couldn't check your game files - hold B to go back.";
+  if (reason == "build_mismatch")
+    return "Game versions don't match - hold B to go back.";
+  if (reason == "update_required" || reason == "unsupported_version")
+    return "Update your game to host - hold B to go back.";
+  if (reason == "rate")
+    return "Too many tries - wait a bit or hold B to go back.";
+  if (reason == "busy")
+    return "Hosting is busy - wait a bit or hold B to go back.";
+  return "Couldn't open the lobby - hold B to go back.";
+}
+
 inline const char* RoomError(std::string_view reason)
 {
   if (reason == "no_room")
@@ -191,9 +225,10 @@ class RoomSearch
 public:
   using Clock = std::chrono::steady_clock;
 
-  bool Join(std::string_view code)
+  // Without `any` only a code that starts with Y, as BO's own rooms never have one.
+  bool Join(std::string_view code, bool any = false)
   {
-    if (code.size() != 4 || code.front() != 'Y' ||
+    if (code.size() != 4 || (code.front() != 'Y' && (!any || RoomLetters.find(code.front()) == RoomLetters.npos)) ||
         code.find_first_not_of(RoomLetters, 1) != code.npos)
       return false;
     Close();
@@ -244,7 +279,7 @@ public:
     }
     // A host's normal game pings extend the same code. There is
     // no local expiry timer for that socket, even before the first ping.
-    if (now < next_ || wait_.generation)
+    if (now < next_ || wait_.generation || (!guest_ && room_id_.empty() && now < create_after_))
       return;
     // A drop before the first ping suspends the four letters.
     returning_ = !room_id_.empty();
@@ -276,8 +311,15 @@ public:
       until_ = now + std::chrono::seconds(45);
     wait_ = {};
     next_ = now + std::chrono::seconds(2 << backoff_);
-    if (reason == "busy" && !room_id_.empty() && retry_after_ms > 0)
-      next_ = std::max(next_, now + std::chrono::milliseconds(retry_after_ms));
+    if ((reason == "busy" || reason == "rate") && retry_after_ms > 0)
+    {
+      const auto deadline = now + std::chrono::milliseconds(retry_after_ms);
+      next_ = std::max(next_, deadline);
+      // Leaving cancels the request, but changing letters or seats cannot
+      // shorten a server delay on creates. Joins don't use this deadline.
+      if (Hosting() && !guest_ && room_id_.empty())
+        create_after_ = deadline;
+    }
     if (backoff_ < 5)
       ++backoff_;
   }
@@ -321,7 +363,7 @@ private:
 
   std::string host_, room_id_, mode_ = "unranked";
   bool guest_ = false, returning_ = false;
-  Clock::time_point next_{}, until_{};
+  Clock::time_point next_{}, until_{}, create_after_{};
   unsigned backoff_ = 0;
   uint64_t generation_ = RoomGeneration;
   SharedTarget wait_;

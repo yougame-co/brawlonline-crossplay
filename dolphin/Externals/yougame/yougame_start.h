@@ -109,7 +109,7 @@
  * quit), to updating.json in its profile folder (Electron's userData) under FOLDERID_RoamingAppData.
  * Production: "yougame-desktop" (the packaged app's folder) first, then "YouGame" (should a later
  * build add a productName); the first valid one wins (see yg__start_profiles). Staging: "YouGame
- * Staging" first, then "YouGame Staging (agent build)" (its earlier name). The hook only reads it, never writes or deletes it, and only on a
+ * Staging" first, then "YouGame Staging (agent build)" (its name before 11-15). The hook only reads it, never writes or deletes it, and only on a
  * fixed local drive: a Roaming folder redirected to a network share or a removable drive is never
  * opened, so it cannot stall the game. It takes the marker only when it is a regular
  * file under 1 KiB, `v` is 1, `at` is at most 5 minutes old and at most 60 s ahead of this
@@ -124,7 +124,7 @@
    header before libc headers in that one file. Only then, and only in strict mode, are the feature
    macros set, so a gnu/C++ build and every other file keep glibc's defaults untouched. XSI (700)
    as well as POSIX 2008: realpath is XSI in glibc's headers (a strict -std=c99 build on Ubuntu 24.04
-   failed on it). */
+   failed on it, 11-17). */
 #if defined(__linux__) && defined(YOUGAME_START_IMPLEMENTATION) && defined(__STRICT_ANSI__) && \
     !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -193,8 +193,8 @@ typedef struct yg_start_options {
   unsigned update_to_magic; /* YG_START_UPDATE_TO_MAGIC: also clear update_to at entry */
   int ask;                  /* when the game asks: YG_START_ASK_AT_START (0, the default),
                                YG_START_ASK_LATER or YG_START_ASK_ON_USE; any other value: at start */
-  const char *name;         /* optional: the game's name as players know it ("Melee Unlocked"), shown
-                               in the window ("Play Melee Unlocked online"). 1 to 40 characters:
+  const char *name;         /* optional: the game's name as players know it ("Rocket Runners"), shown
+                               in the window ("Play Rocket Runners online"). 1 to 40 characters:
                                letters, digits, spaces and . , ' - : ! & + ( ). Else "this game". */
   int needs;                /* 1 = the game needs YouGame to run at all (no offline play): the window's
                                other button says Quit, it asks at every start, and on
@@ -289,7 +289,7 @@ static int yg__start_raised_rule(int full, int elevated, int shell_peer) {
 #endif
 
 /* Every text the small window shows, on every system. Plain ASCII only. The game's name (`name`)
-   goes where the mock says "Melee Unlocked"; without one (or one that isn't plain text) the window
+   goes where the mock says "Rocket Runners"; without one (or one that isn't plain text) the window
    says "this game". Never "the free app": YouGame is "a free app" at most. */
 #define YG__START_TEXT_MISSING 0     /* not installed */
 #define YG__START_TEXT_DIDNT_OPEN 1  /* started in the tray, but not running within open_wait_ms */
@@ -484,18 +484,7 @@ static int yg__start_version_at_least(const unsigned have[3], const unsigned wan
    these names live. The same certificate also signs the installer ("YouGame-<version>-win-x64.exe"),
    the uninstaller ("Uninstall <product>.exe": same ProductName, a long FileDescription, no
    InternalName) and resources\elevate.exe: each fails these checks.
-   Sources:
-   - STAGING: read from signed staging 0.13.1408 (file "YouGame Staging.exe",
-     ProductName = FileDescription = InternalName "YouGame Staging", OriginalFilename present and
-     empty, CompanyName "YouGame", installed in %LOCALAPPDATA%\Programs\yougame-staging). It matches the
-     config: desktop/build/staging.cjs:19 productName "YouGame Staging"; staging-installer.cjs:23
-     Windows package name "yougame-staging" (a one-click per-user install folder is the package name:
-     app-builder-lib targetUtil.js getWindowsInstallationDirName); rcedit writes InternalName = exe
-     name without ".exe" and OriginalFilename = "" (app-builder-lib winPackager.js
-     signAndEditResources).
-   - PRODUCTION: from config, not yet read from a production binary: desktop/electron-builder.yml:6
-     productName "YouGame", :83-84 oneClick true / perMachine false, desktop/package.json:2 name
-     "yougame-desktop"; FileDescription, InternalName and CompanyName assumed as on staging. */
+   The table below gives the allowed product names and installation folders. */
 typedef struct yg__start_allowed {
   const wchar_t *file;    /* the exe's name, the path's last part (any letter case) */
   const wchar_t *product; /* ProductName = FileDescription = InternalName (exact) */
@@ -510,11 +499,7 @@ static const yg__start_allowed yg__start_allow[2] = {
 
 /* SIGNER: the leaf's subject CN and O are both "Fluo Inc.", and its issuer is Microsoft's identity
    verified code signing CA: issuer O "Microsoft Corporation", issuer CN starting with
-   "Microsoft ID Verified CS " (the CA number changes). Read from signed staging 0.13.1408 (subject
-   "CN=Fluo Inc., O=Fluo Inc., L=Orlando, S=Florida, C=US", issuer "CN=Microsoft ID Verified CS EOC CA
-   03, O=Microsoft Corporation, C=US"). The leaf is re-issued every few days, so no thumbprint or
-   serial pin. L, S and C are not pinned: desktop/WINDOWS_SIGNING.md says the certificate "still lists
-   Orlando until it is renewed", so the locality is expected to change. */
+   "Microsoft ID Verified CS " (the CA number changes). The leaf is renewed frequently. */
 #define YG__START_SIGNER_CN L"Fluo Inc."
 #define YG__START_SIGNER_O L"Fluo Inc."
 #define YG__START_ISSUER_O L"Microsoft Corporation"
@@ -652,16 +637,8 @@ static int yg__start_env_drop(const wchar_t *entry) {
 
 /* THE UPDATE MARKER. Right before YouGame quits to install an update it writes updating.json in its
    profile folder, app.getPath("userData"), under FOLDERID_RoamingAppData (the known folder Electron's
-   app.getPath("appData") is). The app writes it (desktop/src/updating-marker.ts).
-   [0] production: Electron names userData after app.name, which is package.json's productName, else
-   its name. desktop/package.json has name "yougame-desktop" and no productName ("YouGame" is set only
-   in electron-builder.yml, for the installer and program names), main.ts never calls setName or sets
-   userData for production, and our own Windows tests look under
-   %APPDATA%\yougame-desktop. So "yougame-desktop" is the folder, read first; "YouGame" is read too,
-   since a later build that sets productName would move it there and games already shipped must keep
-   working. The first valid marker wins. [1] staging: main.ts sets userData to "YouGame Staging"
-   (STAGING.userDataName, desktop/src/staging-profile.ts), read first; "YouGame Staging (agent build)"
-   is the folder it had before (the app renames it once, and keeps it when the rename fails). */
+   app.getPath("appData") is).
+   Check the current and legacy folders in order. The first valid marker wins. */
 #define YG__START_PROFILES 2
 static const wchar_t *const yg__start_profiles[2][YG__START_PROFILES] = {
   {L"yougame-desktop", L"YouGame"},
@@ -1054,7 +1031,7 @@ static int yg__start_mac_bundle_ok(unsigned long owner, unsigned long user,
   return directory && yg__start_mac_owner_ok(owner, user) && !(mode & 0022u);
 }
 
-/* Match the app's own development exclusions. Resolved paths have no dot parts.
+/* Match the app's development exclusions. Resolved paths have no dot parts.
    Additionally restrict quiet starts to Applications folders; mounted/build copies must not run. */
 static int yg__start_mac_candidate(const char *path, const char *home) {
   const char *p;
@@ -1139,14 +1116,12 @@ static int yg__start_download_page(int staging, const char *game);
 
 #if defined(__linux__) || defined(YOUGAME_START_TESTING)
 /* THE LINUX TRAY START's pure checks (the seam tests run them on any system). An AppImage has no
-   installer: the app writes its own desktop entry at each start (desktop/src/linux-desktop.ts
-   desktopEntry, main.ts linuxDesktopEntry), only for an AppImage started as one
-   (os-handlers.ts linuxInstalled). It is the only program the hook starts on Linux, and only when
+   installer: the app writes its own desktop entry at each start when running as an AppImage. It is the only program the hook starts on Linux, and only when
    that entry has exactly the shape the app writes:
      [Desktop Entry]
      Type=Application
      Name=YouGame
-     Exec="<absolute path to the .AppImage>" "--ozone-platform=x11" %U   (older apps: no switch)
+     Exec="<absolute path to the .AppImage>" "--ozone-platform=x11" %U   (before 10-22: no switch)
      MimeType=x-scheme-handler/yougame[-staging];
      X-YouGame-Version=<version>
    Anything else (an unquoted path, a shell or env wrapper, another argument or field code, an
@@ -1199,8 +1174,8 @@ static int yg__start_build_folder(const char *at, size_t n, int mac) {
 /* The AppImage path the entry names. Absolute, under the cap, plain text (no control character and
    none of " \ ` $ %, which the app would have escaped: refused rather than unescaped), no empty, "."
    or ".." part, a file name ending in .AppImage (any letter case, as os-handlers.ts linuxInstalled),
-   and none of the build or development folders the app itself refuses to register from, as checked
-   part by part below. */
+   and none of the build or worktree folders os-handlers.ts devPathReason refuses: a part containing
+   "worktree", (win|linux)-*-unpacked, release-staging, .claude, or desktop/release. */
 static int yg__start_linux_path_ok(const char *path) {
   const char *seg, *prev = NULL;
   size_t n, prev_n = 0, i;
@@ -1308,7 +1283,7 @@ static void yg__start_linux_launch_argv(char *path, int x11, int staging, char *
    YouGame's own and Electron's switches (YOUGAME_*, ELECTRON_*: ELECTRON_RUN_AS_NODE would run it as
    plain Node), Node's preload and extra-CA settings, every loader setting (LD_*: Steam's overlay
    LD_PRELOAD and runtime LD_LIBRARY_PATH are the game's, not YouGame's), Steam's launch markers
-   (YouGame would read itself as started by Steam: desktop/src/steam-input.ts) and the rest of what
+   (YouGame would read itself as started by Steam) and the rest of what
    Steam sets for the game alone (STEAM_RUNTIME*, PRESSURE_VESSEL_*, its overlay's Vulkan layer
    ENABLE_VK_LAYER_VALVE*, its controller hiding SDL_GAMECONTROLLER* and SDL_JOYSTICK*: YouGame
    outlives the game and sets its own for its children), and an AppImage game's own APPIMAGE,
@@ -1479,7 +1454,7 @@ static int yg__start_appimage_magic(const unsigned char *head, size_t n) {
          head[8] == 'A' && head[9] == 'I' && head[10] == 2;
 }
 
-/* Steam's launch markers, the ones desktop/src/steam-input.ts reads as "launched by Steam": a game
+/* Steam's launch markers, the ones the app reads as "launched by Steam": a game
    Steam started (a Steam game or a non-Steam shortcut) has at least one of them set and not blank. */
 static const char *const yg__start_steam_markers[] = {"SteamAppId", "SteamGameId", "SteamClientLaunch",
   "SteamOverlayGameId"};
@@ -3496,7 +3471,7 @@ extern char **environ;
 #endif
 
 /* A Mac has a menu bar. A Linux desktop need not have a tray: the app then still starts with no
-   window (desktop/src/main.ts ensureTray), and the game reaches it over its channel. */
+   window (tray mode), and the game reaches it over its channel. */
 #define YG__START_TRAY_SYSTEM 1
 
 static void yg__start_sleep(unsigned ms) { poll(NULL, 0, (int)ms); }
@@ -3852,7 +3827,7 @@ static long yg__start_read_own(const char *path, char *buf, size_t cap) {
 
 /* Only the entry the app writes for itself: the link type's handler must be yougame.desktop
    (yougame-staging.desktop), and that file in $XDG_DATA_HOME/applications (where
-   desktop/src/linux-desktop.ts writes it) must be this user's, not writable by others, at most
+   the app writes it) must be this user's, not writable by others, at most
    4 KiB. Never an entry from another folder, whatever names it. */
 static int yg__start_app_find(int staging, yg__start_app *app) {
   const char *want = staging ? "yougame-staging.desktop" : "yougame.desktop";

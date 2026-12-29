@@ -1,5 +1,5 @@
 // Sealed datagrams between two yougame-links helpers, the replay window, and the per-link X25519
-// key exchange (docs/NATIVE_NET_DIRECT.md, "Wire format": link keys exist only
+// key exchange ("Wire format": link keys exist only
 // in the helpers; the app sees public keys and the binding context, never a secret).
 #pragma once
 #include <array>

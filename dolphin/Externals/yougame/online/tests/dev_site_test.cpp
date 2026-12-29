@@ -105,7 +105,7 @@ std::string error() { return str(status(), "error"); }
 
 void addresses() {
   CHECK(devAddress(site + "/api/omc/queue", false) && devAddress(rooms + "/match?x", true));
-  for (const std::string url : {"http://127.0.0.1:3221", "http://127.0.0.1:32210/", "http://127.0.0.1:3221@other.invalid/",
+  for (const std::string url : {"http://127.0.0.1:3221", "http://127.0.0.1:32210/", "http://127.0.0.1:3221@invalid/",
                                 "http://127.0.0.1:3219/", "http://localhost:3221/", "https://127.0.0.1:3221/",
                                 "https://staging.yougame.co/", "https://yougame.co/", "ws://127.0.0.1:3241/"})
     CHECK(!devAddress(url, false));

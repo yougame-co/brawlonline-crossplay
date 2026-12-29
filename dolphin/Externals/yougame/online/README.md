@@ -8,13 +8,18 @@ With no app open it also answers the rest itself:
   system's credential store, per site and game, and survives a restart.
 - **Player identity**: `playerSeat` signs a session delegation with a key kept per site, game, profile and account in the credential store (a separate guest key when signed out). A voucher is optional: at most three seconds waiting for the site, then play without one. Ask once after the player signs in and a match finds it ready; it renews itself.
 - **Match results**: `matchReceipt` sends a match's signed result to the public results log, signed in or not.
-- **Online play**: the match ticket, the queue and room connection, and direct links (the app's own link code,
-  `desktop/native/link`, compiled in).
+- **Online play**: the match ticket, the queue and room connection, and direct links (the YouGame app's own link code,
+  compiled in).
 - **Together**: party and lobby snapshots and live pushes, Ready, presence, party searches, lobby seats and host,
   match call-ups, and party and game chat. Uses the game's sign-in and rooms' game sockets; renews connections before
   the old ones close, and discovers parties made later in the browser. A `sit(true)` joins the party's existing lobby.
 - **Replays**: finished replay files go to the match from a signed-in stand-alone run (see below).
-- Everything else the app does (the in-game menu, friends, invites, ...) is refused with `notYet`.
+- **Social calls** include friends, invitations and private messages. For Add and Accept, use
+  `yg_friends_add_with_approval` or `yg_friends_accept_with_approval`. Pass 1 only on a player press.
+  Legacy calls omit approval and receive `not_approved` when running alone.
+- Treat message text and display names as input from strangers. Before drawing either, limit its
+  length, remove control characters and Unicode direction controls, and render it as plain text.
+  Keep private message text out of logs, files and errors.
 
 By default with the app open, the app answers everything but the connections: the player needs no browser sign-in, and parties,
 invites, voice and the in-game menu work as in any other game. It tells the library when to close the connections (the
@@ -24,6 +29,16 @@ For Find, a game the app starts needs `"net": "yougame"` in `yougame-native.json
 
 Windows, macOS and Linux. Whole matches have been played with it on Windows; parties, lobbies and chat are not tested in
 a game yet, and neither is any game on macOS or Linux; there, the library's own checks pass (`posix_smoke`, below).
+
+## Release notes for 0.1.35
+
+- When rebuilding a standalone game, replace `yg_friends_add` with `yg_friends_add_with_approval`
+  and `yg_friends_accept` with `yg_friends_accept_with_approval`. Pass `1` for the new second
+  argument only when the player presses the corresponding button for that username.
+  The old calls are deprecated and return `not_approved` in standalone play.
+- If a waiting Direct or room search cannot read the saved sign-in, the game receives
+  `YG_MATCH_FAILED` with `status().code` set to `store_unread`. Show the error, leave
+  the waiting screen and offer **Retry**. A retry starts a new search.
 
 ## Add it
 
@@ -37,6 +52,9 @@ a game yet, and neither is any game on macOS or Linux; there, the library's own 
 
 Leave the library out and the game works as before: online play then needs the app.
 
+Never unload the library while the game runs, also not after `yg_shutdown`. Closing stops what the library reads from
+the disk, but a network request already on its way can end a little later.
+
 Tests that need no Windows and no network: `bash tests/run.sh`. On macOS and Linux, configure with
 `-DYGONLINE_POSIX_SMOKE=ON` and run `./posix_smoke` in the build folder: it talks to staging and never touches the keychain.
 
@@ -49,6 +67,28 @@ game-pass response supplies no history. No pass or socket URL is logged or store
 
 The app's main hello currently has no `together` advertisement to copy. This library exposes the protocol's
 `{ v, level, ops, kinds }` descriptor there while signed in; its `together` hello matches the page's answer above.
+
+## Cancel a pending browser sign-in
+
+For a custom button in a standalone game, use the same C or C++ channel for
+both actions. Call the second function when the player presses Cancel.
+
+```c
+static void start_login(yg_callback reply) {
+  yg_call("signIn", "{}", 0, reply, NULL);
+}
+static void cancel_login(yg_callback reply) {
+  yg_call("cancelSignIn", "{}", 0, reply, NULL);
+}
+```
+
+The cancel reply contains `{"cancelled":true}` if the library stopped waiting.
+An unanswered `signIn` call ends with `declined`. If the page was already offered,
+the game receives `signInCancelled` instead. A Find waiting for that sign-in
+returns to idle. The library ignores late replies and the player can retry.
+Cancellation leaves the browser tab alone. With no pending request, including
+after approval, the result is `{"cancelled":false}` and the account stays signed in.
+Older hosts may reject the request. Never use `signOut` as a fallback.
 
 ## Session store
 
@@ -68,9 +108,12 @@ Lock the session key during a read, rotation, installation or deletion. The
 launcher releases it during the exchange and checks the slot again before
 installing. The game retries saving a rotated session while the old record
 remains. After a refused read, menu retries share a 60-second pause before
-asking the system again. A sign-in page in progress does not prove the
-slot is empty. After device approval the game retries a busy lock for up
-to ten seconds. If the store refuses a read or write, it keeps the new
+asking the system again. After a refusal ends a waiting search, call Find
+again only when the player presses Retry. Unread message checks, including
+a launcher resuming its watch, wait for a successful foreground read when
+the current session expires. On a player retry, refresh the account with
+`hello` first. A sign-in page in progress does not prove the slot is empty.
+After device approval the game retries a busy lock for up to ten seconds. If the store refuses a read or write, it keeps the new
 session in memory for this run. Replay uploads never retry a refused
 store on their own.
 
@@ -115,11 +158,11 @@ and Linux, and again on hello. A completed handoff to a signed-out game pushes
 library alone refreshes the player session. If an existing session still works
 for the same account, the launcher keeps it and leaves its ownership unchanged.
 
-Both test suites read [the synthetic store vector](tests/session-store.json).
+The offline suite reads [the synthetic store vector](tests/session-store.json).
+The following optional check also needs the separate sign-in launcher source.
 For a cross-process check build `online_store_peer` with `-DYGONLINE_STORE_PEER=ON`
-and set `YGONLINE_STORE_PEER` to its absolute path. Run
-`cargo test --manifest-path engines/signin/rust/Cargo.toml platform_peer -- --ignored`
-from the repository root under a disposable test user. Windows uses an isolated test
+and set `YGONLINE_STORE_PEER` to its absolute path. Run the sign-in launcher's own
+`cargo test platform_peer -- --ignored` under a disposable test user. Windows uses an isolated test
 target. On Unix this runs the Linux file backend in a temporary test directory.
 
 ## Replays
@@ -300,7 +343,15 @@ room and can void the set. An explicit cancel or `match_over` before a report ab
 set. A socket loss alone does not. After link release the loop keeps a pending report
 until confirmation, a void, or the same end of retries. Find and Cancel proceed immediately.
 The signed report continues in the background while the library stays open.
-Pending set reports live only in memory. Closing the game stops retries, and reopening it cannot restore them.
+Pending set reports live only in memory, and nothing restores them. The delivery stops when the
+game closes, also when it closes while offline, and when the player signs out in this game. A
+sign-in that ends by itself doesn't stop it: it expired or was revoked, or another copy on the PC
+signed out or changed the account. The report then still goes out with that set's own ticket and
+signature, for as long as Rooms accepts the ticket. The library never renews it. In a game that
+runs its rooms through the YouGame app, the ticket is the app's, and the report ends with it.
+When a set's room is gone, the library stops trying and the player reads why: code `cup_over` for
+a tournament match, `set_lost` for any other set. After a newer Find only the log says so. A lost
+connection alone keeps retrying.
 The last result remains visible until the next Find.
 
 ### Tournament matches
@@ -311,6 +362,12 @@ Never log the code. Add `"guest":true` to allow guest play when signed out. A si
 player uses their account even with that option. The app must advertise `omcCup: 1`
 for an account search. A missing Cup ticket echo ends the search.
 
+When the player pressed Play on a match page, the app passes that match's code along. Call
+`yg_online_cup_code(char out[13])` (`YG_MATCH_CUP_CODE`) after `yg_init` and before any Find, while the
+code box is open and empty. Before `yg_init`, two clients could read the app's messages. A return of 1
+copies the code once, 0 means none or not yet. While a search or match runs, the call never starts a
+client. Fill in the box and let the player start the search.
+
 While waiting, `status().cup` gives the match id, opponent, bestOf and until (Unix ms).
 After pairing, read `set` as above for best of three or five. Read `cup.names` in slot
 order, `cup.games` for the winners so far and optional `cup.live` for the feed URL.
@@ -320,10 +377,11 @@ Slot 0 always hosts. After a lost link, search again with the same code. Include
 previous games in the final report. Call `set_abort` only for a deliberate withdrawal.
 A lost connection never sends a Cup abort. The result can be `pending`, `confirmed`
 or `organizer`. For any organizer decision, show “The organizer will decide this match.”
-Call `set_report` for a finished set even after `organizer`. The library sends that report
-once, also after a lost connection, so the organizer can see it. The status stays `organizer`.
+Call `set_report` for a finished set even after `organizer`. The library still sends that report,
+also after a lost connection, so the organizer can see it. The status stays `organizer`.
 The code `cup_over` means the match has ended. Show its text, which can say how: “You won this match.”
-It also comes when the match ended while the player was offline, in place of a `set_result`.
+It also comes when the match room is gone after a lost connection, in place of a `set_result`. The
+bracket can still have the match open then, and the same code brings the player back.
 
 ### Public team searches
 
@@ -382,13 +440,34 @@ After a match in such a room, search again with mode "room" and the long room id
 status(), with the same account options.
 
 The code "choose_opponent_game" means that the opponent's code belongs to players of two
-games. Ask the player which one, then search again with `"opponent_game"`. The code
+games. Ask which game, then search again with the same opponent code and
+`"opponent_game"` set to the selected game id. Pass only a game offered by the service.
+Leave this field out of queues, invitations and room joins. The code
 "direct_sign_in" means that neither player has an account: one of them needs to sign in.
 A "friend" search in a shared pool can also answer with phase "waiting".
 
-Direct uses one to four letters, # and 1–9999, at most eight characters in all. The host
-supplies its own four-letter room_code. Read room_code to share and room to rejoin
-from status(). A waiting response gives phase "waiting" and retries with a new nonce
+Direct uses one to four letters, # and 1–9999, at most eight characters in all. With a signed-in account, use `find("create_room", "{}")` to let the site choose the code.
+Guest and automatic searches supply a four-letter code. Use `room` to rejoin. On the host, show
+`room_code` only when `room_welcomed` is true in the same status snapshot. A reservation,
+ticket or socket opening is too early. The host's own welcome in that private
+room makes the code available. A drop hides it until a new welcome. Cancel,
+expiry and a new Find clear it. The code a friend typed stays available to them.
+
+For example, with your game's JSON reader, refresh the label every frame,
+even when `next()` has no event. A missing flag is not confirmation.
+
+```cpp
+char buffer[8192];
+std::string label;
+if (m && m->status(buffer, sizeof buffer) > 0) {
+  const auto status = parse_json(buffer);
+  if (status.value("room_welcomed", false))
+    label = status.value("room_code", std::string{});
+}
+set_room_code_label(label); // an empty label hides the code
+```
+
+A waiting response gives phase "waiting" and retries with a new nonce
 every five seconds or after a longer server wait. If the other Direct seat never fills
 and the server requests a new search, the library retries with a fresh key after about
 1.5, 3, then 5 seconds with a small random delay, respecting longer server waits.
@@ -471,7 +550,8 @@ Invitations delivered by the app keep their existing account flow.
 With `YG_MATCH_ACCOUNT_AUTO`, pass `{"account":"auto"}` in the Find target to use the first signed-in account
 below without opening a browser. Add `"guest":true` to permit a casual queue
 or a private 1v1 code join as a guest when both are signed out. Keep the existing guest profile and fingerprint.
-Automatic selection waits up to eight seconds while another copy of the game holds the session store,
+Automatic selection can use a current session in this copy even while another copy
+holds the session store. Without current access it waits up to eight seconds for the store,
 then fails with code `busy`; search again in a moment. A store it couldn't read never counts as signed out,
 so the player doesn't become a guest. A launcher account change ends the departing
 player’s local search and lobby. Guest connections and active matches continue.
@@ -485,9 +565,27 @@ player’s local search and lobby. Guest connections and active matches continue
 A search keeps the account it started with through retries and reconnects. A sign-in meanwhile counts from the next
 search. While it runs, `status()` has `"identity"`: `app`, `library` or `guest`.
 
+### Which account got the seat
+
+With `YG_MATCH_TICKET_ACCOUNT`, `status()` has `"account"` from the moment the site gave the search or room its ticket until
+the match is over. A game that sends `mpTicket` itself reads the same field in the answer. The value is this game's own name
+for the account, the same every time in this game, or `"guest"`.
+
+To notice a seat given to another account than the one the player started with:
+
+1. Keep the account to compare with. In the app that is `account` of the hello (`null` there means no account: compare it with
+   `"guest"`). The library's own hello has no `account`: without the app, keep the first ticket's.
+2. Compare when the phase becomes `queue` or `room`, and again at `matched`. For an `mpTicket` of your own, compare each answer.
+3. Only two values that are both there and differ mean another account. A missing field means an older site, app or library:
+   treat it as unknown and play on.
+4. The `go` from the queue has no `account`. Its fresh ticket is for the same seat, so the last answer's account still holds.
+
+Only this player's own game gets the field. It is never in the ticket, the room or a result.
+
 If the app says the player is signed in but can't carry the game yet, the search waits up to the same eight seconds, then
 asks the site once why, and fails. An old copy gets one of the three codes under
-[This version is out of date](#this-version-is-out-of-date), anything else `app_not_ready`.
+[This version is out of date](#this-version-is-out-of-date). `app_update_required` means the YouGame app needs an
+update. Anything else is `app_not_ready`.
 It never turns a signed-in player into a guest by itself: a guest seat doesn't follow
 the player's own settings, such as who may watch. A game that offers guest play instead says so and searches again with
 `"guest":true`. A game the YouGame app started always plays through the app.
@@ -535,7 +633,13 @@ For both guest and signed-in searches, wait for `"queued":true` before dropping 
 Every status includes a boolean `queued`, initially false even in `idle`. The `queue` phase starts
 immediately. Only an accepted ticket and an open queue socket set `queued` to true. It stays true
 through a proposal and goes false on socket loss, replacement, cancellation or leaving for a room.
-An accepted replacement socket sets it true again. On failure, `code` beside `error` carries the site's code (such as `busy`, `no_pool`
+An accepted replacement socket sets it true again.
+After 20 seconds without a queue reply, the library reconnects automatically.
+It keeps the same search, including a pause or accepted proposal, so the server can
+restore a place it still has. Two automatic connection replacements are allowed per
+Find. If the connection keeps failing, status reports `unreachable` and the player
+can start a new search.
+On failure, `code` beside `error` carries the site's code (such as `busy`, `no_pool`
 or `signedOut`) or a library reason (`unreachable`, `app_closed`, `bad_options`, `other`). Codes contain
 1–40 ASCII letters, digits, underscores or hyphens. When the site named a wait, `retry_after` is there too, in whole
 seconds (1–86400): search again no sooner. Show the words in `error` to the player.
@@ -568,7 +672,7 @@ its ring; standalone links use the existing `links.cpp` engine, for either direc
 
 All table methods are safe from the game's frame/driver thread. Calls copy their arguments and post
 work; polling reads mutex-protected snapshots. Network, sign-in, app waits and receipt retries run
-on the library's loop. The driver may overlap one sender with one reader, as in BO's link contract.
+on the library's loop. The driver may overlap one sender with one reader.
 No game calls `set_join_code`, supplies a port/address, parses rooms JSON or handles queue messages.
 Player 0 generates 32 CSPRNG bytes and the room's existing `code`/`got` exchange gives both copies
 the same secret. Queue searches use proposals/accept/go, hold the search for the 90-second grace,
@@ -628,14 +732,13 @@ Read from **`yougame-native.json` beside the executable**, never the working dir
   "omc_fingerprint": "64 hex characters, when the game has a fingerprint",
   "omc_engine_release": "0.9.47",
   "omc_data_dir": "the driver's data folder (optional; $OMC_DATA_DIR otherwise)",
-  "copy_build": "the name and version your omc HELLO gives, e.g. \"Brawl Online v0.2.15\" (optional)"
+  "copy_build": "the name and version your omc HELLO gives, e.g. \"Your Game v1.2.3\" (optional)"
 }
 ```
 
 Set `omc_engine_release` (alias `engine_release`) to the kit's exact `engine_release`, available from
 `omc_drv_engine_release()`. Use 1–64 visible ASCII characters without spaces. Case matters.
-Omit the field when unknown. An empty string fails Find. As specified in omc's `MATCHMAKER.md`,
-the library sends the kit's engine release to YouGame with each search. The kit's own HELLO
+Omit the field when unknown. An empty string fails Find. The library sends the kit's engine release to YouGame with each search. The kit's own HELLO
 decides compatibility.
 
 The same key in the `find()` options overrides the file for one search. Use the options for builds
@@ -652,7 +755,7 @@ A build that declares its online `modes` names each mode's pool inside it
 mode it asks for (`mode`, default `unranked`), and the top-level `pool` is only the fallback for a mode
 without one. A find target's own `pool` overrides both.
 `omc_pool` aliases `pool`; `omc_profile` aliases `profile` (default `slug + "@0"`). Set the profile
-to the same value as `omc_drv_config.profile`, e.g. `brawl-pplus@0` for Brawl. Each find's target can
+to the same value as `omc_drv_config.profile`, e.g. `example@0`. Each find's target can
 override these keys, plus `seats` (default 1), matchmaking `mode` (default `unranked`) and `ranked`
 (default false), alongside its `name`/`room`. Slug, staging and version overrides reconfigure the
 shared online session before searching; while the game's host is open, only a staging change rebuilds it.
@@ -868,19 +971,31 @@ For a guest search the library
 
 1. makes the search's session key, and has the guest player key (kept per profile, as for any seat) delegate it
    ("omc deleg1" ‖ profile ‖ session key ‖ seat 0 ‖ notAfter, 12 hours ahead);
-2. posts `{ game, pool: { profile, fingerprint, engine_release?, mode, channel?, name? }, identities: [one seat], build?, own_mm? }` to
+2. posts `{ game, pool: { profile, fingerprint, engine_release?, mode, channel?, name? }, identities: [one seat], build?, own_mm?, own_mm_key? }` to
    `<site>/api/omc/queue`, signed by the session key in `omc-time`, `omc-nonce`, `omc-session` and `omc-sig`
    (a 401 "clock" is signed once more with the site's time);
 3. opens the answered `socket` exactly as written, its upgrade signed the same way over that text (rooms' 401 "clock"
    gets the same single re-sign), and plays the queue's proposal, accept and go like any search.
 
+Two copies with the same `own_mm` never meet in the open queue, unless both also name the same `own_mm_key`
+(1-32 of a-z 0-9 -) in an unranked search. The key says "my copies with this key can start a match together", so change
+it with every version that can't start one with the version before.
+
 It needs `omc_fingerprint` (the pool is keyed by profile and fingerprint); `pool` (or the mode's pool) goes as the
-pool's `name`, and the target may add `channel` (1-32 of a-z 0-9 . _ -) and `own_mm`. Every refusal (`multiplayer_off`,
+pool's `name`, and the target may add `channel` (1-32 of a-z 0-9 . _ -) and `own_mm`, with `own_mm_key`. Every refusal (`multiplayer_off`,
 `matchmaking_paused`, `busy`, `no_game`, `no_pool`, `pool_ambiguous`, a bad signature, offline) makes the Find FAILED with
 the site's words, with no retry of the refused request (a search that later loses its queue socket, or a match that
 didn't start, searches again with a new request, as any search does). An agent's test copy sends `omc_agent_test`, and its run's
 `YOUGAME_TEST_POOL` tag rides the user agent, which staging reads. The session key, signatures, socket and ticket are
 never logged or stored. Guest lines go to the library's own in-process host even when the YouGame app started the game.
+
+## Fresh staging test seats
+
+Set `YOUGAME_AGENT_TEST=1` and `YOUGAME_AGENT_FRESH=1` together before launch.
+Build the game with the updated `yougame.h` as well as the library. A fresh seat skips app
+discovery and ignores even an app-provided session. Omit the fresh switch to test app handoff.
+Sign-ins and pending results stay in memory. For file uploads, point `YOUGAME_DATA` at an
+existing empty directory dedicated to this run. Otherwise the seat runs without file uploads.
 
 ## Test-only fault switches (agent seats only)
 
@@ -904,7 +1019,6 @@ Seat mode: YouGame staging only for now.
 `open_seat`. A missing table returns null. Match and Host versions are unchanged.
 Each client can participate directly. Rooms records claims and decisions. Peers
 provide the private offer, reply and go channel, trusted public keys, mode documents and live link.
-The reference wire is [JOINT-POOL.md](../../../rooms/JOINT-POOL.md).
 
 ### Direct client (v2)
 

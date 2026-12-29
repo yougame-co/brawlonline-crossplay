@@ -152,6 +152,7 @@ extern const Info<bool> ONLINE_REPLAY_MONTHLY_FOLDERS;
 extern const Info<bool> ONLINE_SEEK_BAR_COLLAPSED;
 
 // The matchmaking host and port in effect (the dev override applied).
+// Empty: this copy has no Brawl Online server. Nothing may connect, look up a name or wait then.
 std::string GetMatchmakingHost();
 int GetMatchmakingPort();
 // The name or address of mm's IPv6 listener (on GetMatchmakingPort): MatchmakingHost6 if set;

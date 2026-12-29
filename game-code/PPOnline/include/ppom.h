@@ -79,7 +79,7 @@ namespace PPOM {
         CMD_FIND_OPPONENT = 0xB4,
         CMD_OPEN_LOGIN = 0xB6,
         CMD_UPDATE = 0xB8,
-        CMD_GET_ONLINE_STATUS = 0xB9,
+        CMD_GET_ONLINE_STATUS = 0xB9,  // payload[0] = 1: explain a locked app mode
         CMD_CLEANUP_CONNECTION = 0xBA,
         CMD_FETCH_CODE_SUGGESTION = 0xBE,
         CMD_GET_RANK = 0xE3,
@@ -285,7 +285,9 @@ namespace PPOM {
 
     // 0xB9 GET_ONLINE_STATUS response payload.
     struct OnlineStatus {
-        u8 state;         // 0 logged out, 1 ok, 2 update required
+        // 0 logged out, 1 ok, 2 update required, 3 app singles only; a build without the game's own
+        // server: 4 Unranked and tournament codes, 5 Ranked too
+        u8 state;
         u8 _pad;
         u16 name[NAME_LEN];
         u16 code[CODE_LEN];
@@ -336,7 +338,7 @@ namespace PPOM {
     // CMD_ROOM response payload (cmd CMD_ROOM, status 0), for every op.
     struct RoomStatus {
         u8 phase;         // RoomPhase
-        u8 error;         // 1: `text` is an error (red)
+        u8 error;         // 1: `text` is an error (red). 2: the other player left the room (`text` says who)
         u8 localPort;     // as Local.localPort
         u8 _pad;
         u32 serial;       // changes whenever text, error or the room changes
@@ -646,9 +648,10 @@ namespace PPOM {
         // Dolphin (still v15, this was padding), every frame: MatchCamera::MATCH_ON and SET_ON, a
         // cross-play match and an undecided tournament set (match_camera.h).
         u8 crossPlay;
-        // Dolphin (still v15, this was padding), every frame: 1 = a tournament code is ready for the next
-        // code box (from the YouGame app, or the match just left). START joins with it.
-        u8 codeReady;
+        // Dolphin (still v15, this was padding), every frame: 0 = this Dolphin takes no tournament codes
+        // (one built without cross-play, or an older one): the menu is as it was. 1 = it does. 2 = and one
+        // is ready for the next code box (from the YouGame app, or the match just left): START joins with it.
+        u8 cupCodes;
     };                    // 0x1A4
 
 
@@ -880,11 +883,7 @@ namespace PPOM {
         // The rules' ledge grab limit (0 off; Dolphin's gameplay session reads it at a time-out).
         // Still v15: reserved before, 0 from a core without it.
         u8 ledgeGrabLimit;   // +0x29
-        // 1: Lucario's 999% taunt is off in this match (Brawl Minus; final_smash.cpp). Still v15:
-        // reserved before, 0 from a core without it, from a server that leaves it on, and when a player
-        // of the match has an older build.
-        u8 noMaxAura;     // +0x2A
-        u8 _reserved[0x15];
+        u8 _reserved[0x16];
     };                    // 0x40
 
     struct Session {
@@ -1064,10 +1063,8 @@ namespace PPOM {
     // card has none.
     //   - map (Dolphin, from the launcher's Online/skins.json): this machine's extra CSS slots, each
     //     standing in for a slot of the stock list (baseSlot). The lock-in carries baseSlot as its
-    //     costume, never the extra slot. Also the slots of costumes that a skin has the place of here and
-    //     that the others see as another one (baseSlot): `marker` names the skin's file then.
-    //   - ownSlot (game, with the lock-in, its seq covers it): the marker's slot of the skin locked in with
-    //     (an extra slot's is its own), 0 none.
+    //     costume, never the extra slot.
+    //   - ownSlot (game, with the lock-in, its seq covers it): the extra slot locked in with, 0 none.
     //   - offlineSlot (game, with ownSlot): the extra slot picked whose skin may not show online, 0 none. Only for
     //     Dolphin's log: the port plays baseSlot.
     //   - panels, ports (Dolphin, §8.1): another player's skin that this machine has on too. No file goes
@@ -1084,8 +1081,7 @@ namespace PPOM {
         u8 slot;          // this machine's CSS slot of it (the costume number the CSS shows)
         u8 baseSlot;      // the slot of the stock list it stands in for
         u8 flags;         // SKIN_SHOWN_ONLINE
-        u8 marker;        // the slot in the name of its file's marker, 0 `slot` (a Dolphin from before too)
-        u8 _reserved[3];
+        u32 _reserved;
     };                    // 8
     struct Skins {
         u32 seq;              // Dolphin: bumped after each write of the map

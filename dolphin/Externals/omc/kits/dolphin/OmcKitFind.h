@@ -95,6 +95,9 @@ bool GuestRoomCodes();
 bool GuestDirect();
 // UI thread. Confirmed long room id, retained through a failed Find.
 std::string HostedRoom(uint64_t generation);
+// UI thread. A visible alias needs a current welcome, even when the recovery id survives.
+bool ShowHostedCode(uint64_t generation, const std::string& code);
+bool CreateFailed(uint64_t generation);
 bool RoomClosed(uint64_t generation);
 // On the Find thread. Never read a lobby or send an action across searches.
 struct RoomControls
@@ -102,7 +105,10 @@ struct RoomControls
   bool host_start = false;
   std::string error;
   bool room_ready = false;
+  bool signed_teams = false;  // The app owns all four seats. There is no parallel BO lobby.
 };
+// Rooms said the other player of this private game chose to leave. Never set by a lost connection.
+bool RoomPeerLeft();
 std::string RoomLobby(uint64_t generation, std::string& mode, RoomControls& controls);
 bool RoomCommand(uint64_t generation, const char* command, int64_t revision, int team,
                  const std::string& id);

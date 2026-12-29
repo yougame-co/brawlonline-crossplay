@@ -2,7 +2,7 @@
   "name": "brawl-online-launcher",
   "productName": "Brawl Online",
   "description": "Launcher for Project+ online play with rollback netcode",
-  "version": "0.2.77",
+  "version": "0.1.0",
   "author": {
     "name": "Brawl Online"
   },

@@ -92,7 +92,11 @@ constexpr size_t MAX_REQUEST_FILE = 4096;
 
 constexpr char TEXT_BUSY[] = "Finish your current game first.";
 constexpr char TEXT_NOT_MENUS[] = "Go back to the menus first.";
+#ifdef BO_YOUGAME_ONLY
+constexpr char TEXT_LOGIN[] = "Rooms aren't available right now. Try again.";
+#else
 constexpr char TEXT_LOGIN[] = "Log in in the launcher.";
+#endif
 constexpr char TEXT_NO_SERVER[] = "Can't reach the server.";
 constexpr char TEXT_LOST[] = "Lost the connection to the server.";
 constexpr char TEXT_PLAYERS_LOST[] = "Lost the connection to the other players.";
@@ -291,6 +295,9 @@ OmcKit::PPOM::SharedRooms s_shared_rooms;
 std::atomic<bool> s_room_playing{false};
 std::string s_leaving_mirror;
 bool s_mirror_leave_pending = false;
+#ifdef BO_YOUGAME_ONLY
+std::chrono::steady_clock::time_point s_local_since{};  // when the player opened the room
+#endif
 
 void CloseSharedRoom()
 {
@@ -1718,7 +1725,7 @@ void Thread()
         s.pending_launch.clear();
         ClearRoom();
       }
-      want = logged_in && !s.conn_hold;
+      want = logged_in && !s.conn_hold && !Config::GetMatchmakingHost().empty();
       // A create/join that waited too long for the connection: tell the player why.
       if (s.pending && now - s.pending_since > PENDING_TIMEOUT)
       {
@@ -2091,6 +2098,20 @@ void Thread()
       }
     }
 
+#ifdef BO_YOUGAME_ONLY
+    {
+      // As below for a room on a server: the game left the room CSS without leaving the room.
+      std::lock_guard lk(s_mutex);
+      if (s.view && !s_shared_rooms.Playing() && s.away_since &&
+          now - *s.away_since > (s.screen == static_cast<u8>(Screen::OnlineBusy) ? AWAY_LEAVE_BUSY : AWAY_LEAVE))
+      {
+        CloseSharedRoom();
+        ClearRoom();
+        Log("the game is away from the room CSS: closed the room");
+      }
+    }
+#endif
+
     SuperviseGame(now);
 
     // Files. A game switch's own Play is decided every tick, not every FILE_POLL: the switched-to
@@ -2274,6 +2295,15 @@ RulesetListSnapshot RulesetList()
 void AllowSharedRooms(bool enabled)
 {
   std::lock_guard lk(s_mutex);
+#ifdef BO_YOUGAME_ONLY
+  // Replace the local identity and start its new Find in the same locked tick.
+  if (enabled && s.view && s_shared_rooms.RedrawLocalCode(*s.view))
+  {
+    s.game_room = s.view->code;
+    s_local_since = Clock::now();
+    ++s.serial;
+  }
+#endif
   const bool mirrored_guest = s.view && s_shared_rooms.Hosting() && s.view->you != s.view->host;
   if (s_shared_rooms.Poll(enabled, s.view ? &*s.view : nullptr,
                           s.lock_ready && s.lock_char != 0xFF, s.lock_game))
@@ -2287,6 +2317,16 @@ void AllowSharedRooms(bool enabled)
     }
     ++s.serial;  // Snapshot carries the join notice as a normal status line.
   }
+#ifdef BO_YOUGAME_ONLY
+  // The room exists for others once YouGame has it. Until then the line says so, and never waits in silence.
+  if (s.view && !s_shared_rooms.Playing() && !s_shared_rooms.Group())
+  {
+    const bool open = s_shared_rooms.ShowingLocalCode();
+    s.view->status_text = open ? "" : Clock::now() - s_local_since < 15s ? "Opening the room" : OmcKit::PPOM::HostRefused;
+    if (open)
+      s_local_since = Clock::now();
+  }
+#endif
   s_room_playing = s_shared_rooms.Playing() || s_shared_rooms.Group();
 }
 
@@ -2336,6 +2376,60 @@ OmcKit::PPOM::SharedTarget SharedRoomSearch(u64 take)
 }
 #endif
 
+#ifdef BO_YOUGAME_ONLY
+namespace
+{
+// There is no room server in this build. The player's room is this view, with P+'s default rules, and YouGame
+// opens it to other players under its four letters.
+void OpenLocalRoom()
+{
+  // under s_mutex
+  View v;
+  v.is_public = false;
+  v.you = v.host = 1;
+  v.rules = MatchRules{};
+  v.ruleset.name = "P+ default";
+  const UserInfo me = Client::GetUser().GetUserInfo();
+  v.slots[0].open = v.slots[1].open = v.slots[0].host = true;
+  v.slots[0].player.emplace().name = me.display_name;
+  v.slots[0].player->code = me.connect_code;
+  s_local_since = Clock::now();
+  s.pickers = 0;
+  s.game = 1;
+  s_shared_rooms.OpenLocal(v);
+  s.game_room = v.code;
+  s.view = std::move(v);
+  s.phase = Phase::In;
+  RestartAway();
+  Log("opened a room");
+}
+
+// The host's own changes: open or closed slots, and teams. All four open: YouGame's free-for-all or 2v2 room.
+void ChangeLocalRoom(const Request& request)
+{
+  // under s_mutex
+  View& v = *s.view;
+  if (request.op == Op::Slot && request.slot >= 2 && request.slot <= 4)
+    v.slots[request.slot - 1].open = request.flag;
+  else if (request.op == Op::Teams && !request.random)
+  {
+    v.teams = request.flag;
+    v.team_colors = request.colors;
+  }
+  else if (request.op == Op::Team && v.teams)
+    v.slots[v.you - 1].player->team = request.team;
+  else if (request.op != Op::RulesetList)
+    SetError("Rooms here are private and use the default rules.");
+  int open = 0;
+  for (const auto& slot : v.slots)
+    open += slot.open;
+  v.mode = v.teams ? Mode::Teams : open > 2 ? Mode::Ffa : Mode::OneVsOne;
+  s_local_since = Clock::now();
+  s_shared_rooms.NativeState(v, false);
+}
+}  // namespace
+#endif
+
 void Submit(const Request& request)
 {
   if (request.op == Op::Poll)
@@ -2352,6 +2446,29 @@ void Submit(const Request& request)
     return;
   else if (request.op != Op::Team && request.op != Op::RulesetList)
     s_shared_rooms.Withdraw();  // don't race an unacknowledged change of rules or seats
+#ifdef BO_YOUGAME_ONLY
+  if (request.op == Op::Create || request.op == Op::Join)
+  {
+    s.pending.reset();
+    s.rejoin.clear();
+    ClearRoom();
+    if (request.op == Op::Create && !request.twos)
+      OpenLocalRoom();
+    else if (request.op == Op::Create)
+      SetError("This version doesn't have this mode.");
+    else if (!s_shared_rooms.Join(request.code, true))
+      SetError(NormalizeRoomCode(request.code) || request.code.starts_with('Y') ? TEXT_LOGIN : TEXT_NOT_FOUND);
+    return;
+  }
+  if (request.op != Op::Leave)
+  {
+    if (s.view)
+      ChangeLocalRoom(request);
+    else if (request.op != Op::RulesetList)
+      SetError("You are not in a room.");
+    return;
+  }
+#endif
   switch (request.op)
   {
   case Op::Create:
@@ -2497,6 +2614,21 @@ Snapshot GetSnapshot()
     snap.text = s.error;
     snap.error = true;
   }
+  else if (snap.ended)
+    s_room_playing = false;
+#ifdef BO_YOUGAME_ONLY
+  // Nobody else holds this room's state: the player's own coin and lock-in are what the game says.
+  if (s.view && snap.view && !s_shared_rooms.Playing() && !s_shared_rooms.Group() && s.lock_game == snap.game)
+  {
+    auto& me = *snap.view->slots[snap.view->you - 1].player;
+    if (s.lock_char != 0xFF)
+    {
+      me.character = s.lock_char;
+      me.costume = s.lock_costume;
+      me.ready = s.lock_ready;
+    }
+  }
+#endif
   // Mesh SELECT carries the other three coins. Our own room coin is already
   // here, even before the fourth player joins. Never reuse last game's lock.
   if (s_shared_rooms.Group() && snap.view && s.lock_game == snap.game && s.lock_char != 0xFF)

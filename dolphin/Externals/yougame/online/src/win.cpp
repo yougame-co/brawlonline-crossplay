@@ -1,5 +1,6 @@
 #include "win.hpp"
 #include "replays.hpp"
+#include "program_hash.hpp"
 #include <fstream>
 #include <filesystem>
 
@@ -219,6 +220,45 @@ ReplayJournalFile openReplayJournal(const std::string& dir, const std::string& k
     return false;
   };
   return file;
+}
+std::string hashFile(const std::string& name, const Stopped& stopped) {
+  const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), int(name.size()), nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring path(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), int(name.size()), path.data(), n);
+  if (path.compare(0, 4, L"\\\\?\\") != 0) {
+    path = path.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
+  }
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  BCRYPT_ALG_HANDLE algorithm = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  std::string result;
+  try { [&] {
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
+        BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0) return;
+    std::vector<UCHAR> buffer(1024 * 1024);
+    DWORD count = 0;
+    for (;;) {
+      if (stopped) return;
+      if (!ReadFile(file, buffer.data(), DWORD(buffer.size()), &count, nullptr)) return;
+      if (!count) break;
+      if (BCryptHashData(hash, buffer.data(), count, 0) < 0) return;
+    }
+    UCHAR digest[32]{};
+    if (BCryptFinishHash(hash, digest, sizeof digest, 0) < 0) return;
+    static const char hex[] = "0123456789abcdef";
+    result.resize(64);
+    for (size_t i = 0; i < sizeof digest; ++i) {
+      result[2 * i] = hex[digest[i] >> 4];
+      result[2 * i + 1] = hex[digest[i] & 15];
+    }
+  }(); } catch (...) { result.clear(); }
+  if (hash) BCryptDestroyHash(hash);
+  if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+  CloseHandle(file);
+  return result;
 }
 } // namespace ygonline
 
@@ -727,6 +767,7 @@ public:
       : dispatch_(std::make_shared<Dispatch>(loop)), log_(std::move(log)) {}
   ~WinPlatform() override {
     dispatch_->stop();
+    hashing_.stop();
     if (linkDispatch_) linkDispatch_->stop();
     if (engine_) yglink::embed::stop(*engine_);
     closePending();
@@ -785,6 +826,7 @@ public:
     }
     return result;
   }
+#ifndef BO_YOUGAME_CARD
   std::string loadSecret(const std::string& name) override {
     auto target = secretTarget(name);
     unread_ = true;
@@ -821,6 +863,7 @@ public:
     SecureZeroMemory(copy.data(), copy.size());
     return saved;
   }
+#endif
   std::shared_ptr<void> lock(const std::string& name) override {
     // The same thread takes and lets go of it, as Windows asks: every caller is on the loop's.
     HANDLE mutex = CreateMutexW(nullptr, FALSE, (L"Local\\YouGame:" + wide(name)).substr(0, MAX_PATH - 1).c_str());
@@ -856,15 +899,13 @@ public:
     return openReplayJournal((std::filesystem::path(state) / L"yougame-online").u8string(), key);
   }
   void hashProgram(std::function<void(std::string)> done) override {
-    auto dispatch = dispatch_;
-    std::thread([dispatch, done = std::move(done)]() mutable {
-      std::string sha;
-      quiet([&] { sha = programHash(); });
-      dispatch->post([done = std::move(done), sha = std::move(sha)]() mutable { done(std::move(sha)); });
-    }).detach();
+    hashing_.run([dispatch = dispatch_, done = std::move(done)](const Stopped& stopped) {
+      const std::string sha = programHash(stopped);
+      if (!stopped) dispatch->post([done, sha] { done(sha); });
+    });
   }
-  std::string programSha256() override { return programHash(); }
-  static std::string programHash() {
+  std::string programSha256() override { return programHash(Stopped{false}); }
+  static std::string programHash(const Stopped& stopped) {
     std::wstring path(512, L'\0');
     for (;;) {
       const DWORD count = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -873,39 +914,11 @@ public:
       if (path.size() >= 32768) return {};
       path.resize(std::min<size_t>(path.size() * 2, 32768));
     }
-    if (path.compare(0, 4, L"\\\\?\\") != 0) {
-      path = path.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
-    }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    std::string result;
-    quiet([&] {
-      if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
-          BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0) return;
-      std::vector<UCHAR> buffer(LIMIT);
-      DWORD count = 0;
-      for (;;) {
-        if (!ReadFile(file, buffer.data(), DWORD(buffer.size()), &count, nullptr)) return;
-        if (!count) break;
-        if (BCryptHashData(hash, buffer.data(), count, 0) < 0) return;
-      }
-      UCHAR digest[32]{};
-      if (BCryptFinishHash(hash, digest, sizeof digest, 0) < 0) return;
-      static const char hex[] = "0123456789abcdef";
-      result.resize(64);
-      for (size_t i = 0; i < sizeof digest; ++i) {
-        result[2 * i] = hex[digest[i] >> 4];
-        result[2 * i + 1] = hex[digest[i] & 15];
-      }
-      SecureZeroMemory(digest, sizeof digest);
-    });
-    if (hash) BCryptDestroyHash(hash);
-    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    CloseHandle(file);
-    return result;
+    const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string name(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), int(path.size()), name.data(), n, nullptr, nullptr);
+    return hashFile(name, stopped);
   }
   bool startLinks(Handles* game, Handles* engine, std::function<void(std::string)> line) override {
     if (linkDispatch_) linkDispatch_->stop();
@@ -992,10 +1005,12 @@ public:
   }
 private:
   std::shared_ptr<Dispatch> dispatch_, linkDispatch_;
+  OwnThreads hashing_;
   std::function<void(const std::string&)> log_;
   std::shared_ptr<yglink::embed::Engine> engine_;
   std::array<HANDLE, 3> pending_{};
   std::vector<std::weak_ptr<SocketState>> sockets_;
+#ifndef BO_YOUGAME_CARD
   bool unread_ = false;
   static std::wstring secretTarget(const std::string& name) {
     if (name.empty() || name.find('\0') != std::string::npos) return {};
@@ -1003,6 +1018,7 @@ private:
     if (text.empty() || text.size() > CRED_MAX_GENERIC_TARGET_NAME_LENGTH - 8) return {};
     return L"YouGame:" + text;
   }
+#endif
   static Handles values(const std::array<HANDLE, 3>& handles) {
     return {uint64_t(reinterpret_cast<uintptr_t>(handles[0])),
             uint64_t(reinterpret_cast<uintptr_t>(handles[1])),

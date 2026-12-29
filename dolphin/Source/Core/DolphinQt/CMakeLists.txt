@@ -742,10 +742,18 @@ if(USE_RETRO_ACHIEVEMENTS)
     target_compile_definitions(project-plus-dolphin PRIVATE -DRC_CLIENT_SUPPORTS_RAINTEGRATION)
   endif()
 endif()
-include(${CMAKE_SOURCE_DIR}/Externals/omc/kits/dolphin-qt/OmcKitQt.cmake)
-set(bo_site)
-if(YOUGAME_STAGING)
-  set(bo_site STAGING)
+if(USE_YOUGAME)  # YouGame.cmake
+  include(${YOUGAME_DIR}/omc/kits/dolphin-qt/OmcKitQt.cmake)
+  set_property(SOURCE MainWindow.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS YOUGAME_SEARCH=$<BOOL:${YOUGAME_SEARCH}>)
+  set(bo_site)
+  if(YOUGAME_STAGING)
+    set(bo_site STAGING)
+  endif()
+  omc_kit_attach_qt(project-plus-dolphin SLUG "${YOUGAME_GAME_SLUG}" VERSION "${bo_version}" ${bo_site}
+                    PROFILE brawl-pplus@0 POOL omc-0:pplus EMBED_TITLE "Brawl Online")
 endif()
-omc_kit_attach_qt(project-plus-dolphin SLUG "${YOUGAME_GAME_SLUG}" VERSION "${bo_version}" ${bo_site}
-                  PROFILE brawl-pplus@0 POOL omc-0:pplus EMBED_TITLE "Brawl Online")
+
+if(BO_YOUGAME_ONLY)
+  set_property(SOURCE MainWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS BO_YOUGAME_ONLY=1)
+endif()

@@ -116,7 +116,7 @@ typedef struct juice_config {
 
 	void *user_ptr;
 
-	// YouGame patch (desktop/native/link/patch-libjuice.cmake): never use the agent's own socket
+	// YouGame patch: never use the agent's own socket
 	// for a peer; checks, answers and data go only through a local TURN relayed candidate.
 	bool relay_only;
 	// YouGame patch: 0 lets libjuice choose the ICE role, 1 controlling, 2 controlled.

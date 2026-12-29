@@ -25,6 +25,10 @@
 #include "BrawlOnline/Engine.h"
 #include "Core/Core.h"
 #include "SharedPool.h"
+#ifdef BO_YOUGAME_ONLY
+#include "profiles/BrawlOnlineCardRanked.h"
+#include "profiles/BrawlOnlineDirect.h"
+#endif
 #include "BrawlOnline/Online/GameSetup.h"
 #include "BrawlOnline/Online/OnlineSession.h"
 #include "BrawlOnline/Online/Ranked.h"
@@ -40,10 +44,17 @@ std::mutex s_mutex;  // guards everything below
 std::unique_ptr<User> s_user;
 std::atomic<User*> s_user_now{nullptr};  // s_user, for GetUser() without s_mutex
 std::unique_ptr<Matchmaking> s_matchmaking;
+#ifdef BO_YOUGAME_ONLY
+OmcKit::PPOM::AppWait s_app_wait;
+u64 s_direct_offer = 0;  // under s_mutex, for the current app Direct search only
+u64 s_direct_question = 0;  // under s_mutex, never reused for another search
+u64 s_ranked_offer = 0;  // under s_mutex, only for the current card search
+#endif
 SearchOptions s_last_search;
 OmcKit::PPOM::SharedTarget s_shared;
 #ifdef BO_SHARED_POOL
-std::atomic<bool> s_allow_shared{false};
+std::atomic<bool> s_allow_codes{false};   // typed codes and created rooms
+std::atomic<bool> s_allow_shared{false};  // searches among strangers
 std::chrono::steady_clock::time_point s_cup_return_until{};
 std::string s_cup_code;     // the last tournament code entered, never logged
 bool s_cup_over = false;    // ... and its match is played or decided
@@ -325,26 +336,73 @@ std::optional<std::string> FindMatch(const SearchOptions& options)
       });
     });
   }
+#ifdef BO_SHARED_POOL
   const bool cup = OmcKit::PPOM::CupEntry(options.settings.mode, options.settings.connect_code);
   if (cup)
   {
-#ifdef BO_SHARED_POOL
-    if (!options.cancel_on_stop || !s_allow_shared)
+    if (!options.cancel_on_stop || !s_allow_codes)
       return std::string("Cross-play is off in this copy's settings.");
+    if (Rooms::NormalizeRoomCode(options.settings.connect_code))
+      return std::string("That's a room code. Enter it under JOIN ROOM.");
     if (OmcKit::Cup::Normalize(options.settings.connect_code).empty())
       return std::string("That match code isn't right. Check it and try again.");
-#else
-    return std::string("Update your game to play tournament matches.");
-#endif
   }
   else
+#endif
     Ranked::OnSearch();  // Outside s_mutex, as Ranked's other hooks.
+#ifdef BO_YOUGAME_ONLY
+  // Started from the YouGame app, a search goes through it. Any other start uses the YouGame library in
+  // the game: Unranked and a typed code need no app and no account there.
+  const bool direct = !cup && options.settings.mode == Matchmaking::Mode::Direct;
+  const bool app_direct = direct && OmcKit::PPOM::AppOnly(false);
+  const auto direct_offer = app_direct ? OmcKit::PPOM::app_direct_offer.load() : 0;
+  std::string friend_code;
+  if (direct)
+  {
+    if (app_direct && !direct_offer)
+      return std::string(OmcKit::PPOM::DirectUnavailable());
+    friend_code = Rooms::NormalizeConnectCode(options.settings.connect_code).value_or("");
+    // Signed YouGame accounts can also have a one-letter tag.
+    if (app_direct && options.settings.connect_code.find('#') == 1)
+      friend_code = options.settings.connect_code;
+    if (!options.cancel_on_stop || !s_allow_codes)
+      return std::string("Direct isn't available right now. Try again.");
+    if (friend_code.empty())
+      return std::string("That connect code isn't right. Check it and try again.");
+    // The generated guest code isn't the signed app player's identity.
+    if (app_direct)
+    {
+      if (!OmcKit::PPOM::AppDirectTarget(1, friend_code).generation)
+        return std::string("That connect code isn't right. Check it and try again.");
+    }
+    else if (friend_code == GetUser().GetUserInfo().connect_code)
+      return std::string("That's your own code. Enter your opponent's.");
+  }
+  else if (!cup && (!options.cancel_on_stop ||
+                    !OmcKit::PPOM::AppQueue(options.settings.mode, options.settings.connect_code)))
+    return std::string("This version doesn't have this mode.");
+  const bool ranked = options.settings.mode == Matchmaking::Mode::Ranked;
+  const auto offer = ranked ? OmcKit::PPOM::ranked_offer.load() : 0;
+  if (ranked && (!offer || !s_allow_shared))
+    return std::string("Ranked isn't available right now.");
+#endif
   const bool solo = OmcKit::PPOM::BuiltIn && options.cancel_on_stop &&
       options.settings.mode == Matchmaking::Mode::Twos &&
       OmcKit::PPOM::SoloTwos(Rooms::GetSnapshot().view, options.settings.connect_code);
   std::lock_guard lk(s_mutex);
   User& user = GetUserLocked();
-  if ((s_matchmaking && s_matchmaking->IsSearching()) || (!s_matchmaking && s_cancel_on_stop))
+#ifdef BO_YOUGAME_ONLY
+  const bool answering = options.direct_question || options.direct_source;
+  if (answering && (!app_direct || !s_direct_question || direct_offer != s_direct_offer ||
+                    !options.direct_source || options.direct_source > 2 ||
+                    options.direct_question != s_direct_question || s_direct_question != s_cancel_on_stop ||
+                    s_shared.generation != s_direct_question || s_shared.code != friend_code ||
+                    !s_app_wait.active || s_app_wait.lost || Clock::now() >= s_app_wait.deadline))
+    return std::string("Direct search ended. Try again.");
+#else
+  constexpr bool answering = false;
+#endif
+  if (!answering && ((s_matchmaking && s_matchmaking->IsSearching()) || (!s_matchmaking && s_cancel_on_stop)))
     return std::string("a search is already running (mm_cancel first)");
   if (OmcKit::GameSession::Owned() ||
       (s_matchmaking && s_matchmaking->GetState() == Matchmaking::State::ConnectionSuccess))
@@ -369,6 +427,28 @@ std::optional<std::string> FindMatch(const SearchOptions& options)
     auto old = std::move(s_matchmaking);
     s_cleanup_threads.emplace_back([old = std::move(old)]() mutable { old.reset(); });
   }
+#ifdef BO_YOUGAME_ONLY
+  s_direct_question = 0;
+  s_app_wait = {};
+  if (!cup)
+  {
+    // The package's own request. Only its parallel search on the BO server is missing.
+    s_direct_offer = direct_offer;
+    s_shared = app_direct ?
+                   OmcKit::PPOM::OfferedDirectTarget(generation, direct_offer, friend_code, options.direct_source) :
+               direct ? OmcKit::PPOM::DirectTarget(generation, friend_code, user.GetUserInfo().connect_code) :
+                        OmcKit::PPOM::Target(generation, options.settings.mode, options.settings.connect_code);
+    s_ranked_offer = offer;
+    if (ranked)
+      s_shared = OmcKit::PPOM::CardRankedTarget(generation);
+    s_app_wait.Start(Clock::now());
+    SetHandoff("");
+    s_last_search = options;
+    s_searched = true;
+    s_search_mode = static_cast<int>(options.settings.mode);
+    return std::nullopt;
+  }
+#endif
 #ifdef BO_SHARED_POOL
   if (cup)
   {
@@ -436,6 +516,11 @@ void CleanupImpl(bool keep_pair_error)
     shared = OmcKit::GameSession::Owned();
 #ifdef BO_SHARED_POOL
     shared |= s_shared.cup;
+#endif
+#ifdef BO_YOUGAME_ONLY
+    s_direct_question = 0;
+    shared |= s_app_wait.active;
+    s_app_wait = {};
 #endif
     s_shared = {};
     OmcKit::GameSession::Release();
@@ -672,6 +757,9 @@ void CancelGameSearch()
 #ifdef BO_SHARED_POOL
     searching |= s_shared.cup;
 #endif
+#ifdef BO_YOUGAME_ONLY
+    searching |= s_app_wait.active;
+#endif
     if (!s_cancel_on_stop || s_cancel_on_stop != s_generation || !searching)
     {
       return;
@@ -788,8 +876,9 @@ std::optional<Matchmaking::Mode> SearchMode()
 }
 
 #ifdef BO_SHARED_POOL
-void AllowShared(bool on)
+void AllowShared(bool codes, bool on)
 {
+  s_allow_codes = codes;
   if (s_allow_shared.exchange(on) && !on)
   {
     std::lock_guard lk(s_mutex);
@@ -800,14 +889,28 @@ void AllowShared(bool on)
       s_shared = {};
     }
   }
-  Rooms::AllowSharedRooms(on);
+  Rooms::AllowSharedRooms(codes);
+}
+
+// Under s_mutex. A code the player typed may ask YouGame, any other search only when switched on.
+static bool MayShare()
+{
+  return s_shared.cup || s_shared.mode == Matchmaking::Mode::Direct ? s_allow_codes : s_allow_shared;
 }
 
 // Under s_mutex. A library without private tickets must not keep a BO
 // connection error pending, even for the first UI tick.
 static bool FollowingSearch()
 {
-  return s_allow_shared && s_cancel_on_stop && s_shared.generation == s_cancel_on_stop &&
+#ifdef BO_YOUGAME_ONLY
+  if (s_shared.mode == Matchmaking::Mode::Direct && !s_shared.cup && OmcKit::PPOM::AppOnly(false) &&
+      (!s_direct_offer || s_direct_offer != OmcKit::PPOM::app_direct_offer.load()))
+    return false;
+  if (s_shared.mode == Matchmaking::Mode::Ranked &&
+      (!s_ranked_offer || s_ranked_offer != OmcKit::PPOM::ranked_offer.load()))
+    return false;
+#endif
+  return MayShare() && s_cancel_on_stop && s_shared.generation == s_cancel_on_stop &&
          (s_shared.mode != Matchmaking::Mode::Direct || OmcKitFind::GuestDirect());
 }
 
@@ -815,8 +918,18 @@ OmcKit::PPOM::SharedTarget SharedSearch(u64 take)
 {
   // The rooms thread can call GetUser under its own lock. Never nest
   // that lock inside the client locks.
-  if (s_allow_shared && ((take & OmcKit::PPOM::RoomGeneration) || (!take && !SearchMode())))
+  if (s_allow_codes && ((take & OmcKit::PPOM::RoomGeneration) || (!take && !SearchMode())))
+#ifdef BO_YOUGAME_ONLY
+  {
+    // Only this thread polls the app. Its public name is the player's in a room, too.
+    static unsigned s_ticks = 0;
+    if (const auto name = s_ticks++ % 32 ? std::string{} : OmcKitFind::AppPlayer(); !name.empty())
+      GetUser().SetAppPlayer(name);
     return Rooms::SharedRoomSearch(take);
+  }
+#else
+    return Rooms::SharedRoomSearch(take);
+#endif
   const bool twos = SearchMode() == Matchmaking::Mode::Twos;
   const auto party = twos ? Rooms::GetSnapshot().view : std::nullopt;
   // Never take the kit driver lock while holding either client lock.
@@ -832,8 +945,14 @@ OmcKit::PPOM::SharedTarget SharedSearch(u64 take)
   }
   std::unique_lock lk(s_mutex);
   std::unique_lock gate(s_session_gate);
-  if (!s_cancel_on_stop || !s_allow_shared)
+  if (!s_cancel_on_stop || !MayShare())
     return {};
+#ifdef BO_YOUGAME_ONLY
+  // Only this thread polls the app. Its public name stands where the BO account's name would.
+  const auto app_player = OmcKitFind::AppPlayer();
+  if (!app_player.empty())
+    GetUserLocked().SetAppPlayer(app_player);
+#endif
   if (s_shared.cup)
   {
     const auto cup = OmcKit::Cup::Read();
@@ -848,6 +967,29 @@ OmcKit::PPOM::SharedTarget SharedSearch(u64 take)
     s_cancel_on_stop = 0;
     return s_shared;
   }
+#ifdef BO_YOUGAME_ONLY
+  if (s_app_wait.active)
+  {
+    const bool direct = s_shared.mode == Matchmaking::Mode::Direct;
+    // Only a game the app started waits for the app.
+    const bool ready = !app_player.empty() || !OmcKit::PPOM::AppOnly(false);
+    if (!s_app_wait.Observe(ready, false, Clock::now()) || (take && !ready) || !FollowingSearch())
+      return {};
+    if (s_direct_question)
+      return {};  // never accept a late assignment while the player is choosing
+    if (!take)
+      return s_shared;
+    if (take != s_cancel_on_stop)
+      return {};
+    using Games = OmcKitMenu::Games;
+    if (!OmcKit::GameSession::Claim(s_shared.mode == Matchmaking::Mode::Ranked ? Games::BestOfThree :
+                                     direct ? Games::Open : Games::Single))
+      return {};
+    ++s_generation;
+    s_cancel_on_stop = 0;
+    return s_shared;
+  }
+#endif
   if (!s_matchmaking)
     return {};
   const auto state = s_matchmaking->GetState();
@@ -990,7 +1132,7 @@ MatchState GetMatchState()
         s_cancel_on_stop = 0;
         ms.cup_line = played;
       }
-      else if (cup.failed || !s_allow_shared || expired)
+      else if (cup.failed || !s_allow_codes || expired)
       {
         s_cancel_on_stop = 0;
         ms.state = Matchmaking::State::ErrorEncountered;
@@ -1029,7 +1171,7 @@ MatchState GetMatchState()
     }
     const bool error = ms.state == Matchmaking::State::ErrorEncountered;
     const auto mode = Rooms::SharedRoomPlaying() ? Matchmaking::Mode::Teams : s_shared.mode;
-    ms.other_version = s_allow_shared && OmcKitPool::OtherVersion(s_shared.generation);
+    ms.other_version = MayShare() && OmcKitPool::OtherVersion(s_shared.generation);
     if (MatchState ours; OmcKit::PPOM::MatchState(ours, error && SearchServerLost(),
                                                   FollowingSearch() ? s_cancel_on_stop : 0,
                                                   mode, s_shared.code, s_shared.local_code))
@@ -1038,7 +1180,43 @@ MatchState GetMatchState()
       ours.other_version = ms.other_version;
       return ours;
     }
-    if (error && mode == Matchmaking::Mode::Direct && s_allow_shared &&
+#ifdef BO_YOUGAME_ONLY
+    if (s_app_wait.active)
+    {
+      if (mode == Matchmaking::Mode::Direct && s_shared.generation == s_cancel_on_stop &&
+          OmcKit::PPOM::AppOnly(false) && !s_last_search.direct_source &&
+          OmcKit::PPOM::direct_refusal.Asking(s_cancel_on_stop) &&
+          !s_app_wait.lost && s_app_wait.connected && FollowingSearch())
+      {
+        if (!s_direct_question)
+        {
+          s_direct_question = s_cancel_on_stop;
+          s_app_wait.deadline = Clock::now() + std::chrono::minutes(10);
+        }
+        if (Clock::now() < s_app_wait.deadline)
+        {
+          ms.state = Matchmaking::State::Matchmaking;
+          ms.direct_question = s_direct_question;
+          return ms;
+        }
+      }
+      if (!s_direct_question && !s_app_wait.lost && FollowingSearch() &&
+          (OmcKitPool::Pending(s_cancel_on_stop) ||
+           (!s_app_wait.connected && Clock::now() < s_app_wait.deadline)))
+        ms.state = Matchmaking::State::Matchmaking;
+      else
+      {
+        s_cancel_on_stop = 0;
+        ms.state = Matchmaking::State::ErrorEncountered;
+        ms.error = mode == Matchmaking::Mode::Direct ? OmcKit::PPOM::DirectUnavailable() :
+                   s_app_wait.lost ? "The app disconnected." : "Search ended. Try again.";
+        if (mode == Matchmaking::Mode::Direct)
+          OmcKit::PPOM::direct_refusal.Apply(s_shared.generation, ms);
+      }
+      return ms;
+    }
+#endif
+    if (error && mode == Matchmaking::Mode::Direct && s_allow_codes &&
         s_matchmaking->GetConnectAttempts() == 0)
       OmcKit::PPOM::direct_refusal.Apply(s_shared.generation, ms);
     if (error)
@@ -1075,7 +1253,10 @@ picojson::object MatchmakingStatus()
   if (s_searched)
   {
     o["mode"] = picojson::value(Matchmaking::ModeName(s_last_search.settings.mode));
-    o["opponent_code"] = picojson::value(s_last_search.settings.connect_code);
+#ifdef BO_YOUGAME_ONLY
+    if (s_last_search.settings.mode != Matchmaking::Mode::Direct || !OmcKit::PPOM::AppOnly(false))
+#endif
+      o["opponent_code"] = picojson::value(s_last_search.settings.connect_code);
   }
   if (mm)
   {

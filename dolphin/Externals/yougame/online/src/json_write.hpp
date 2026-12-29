@@ -1,4 +1,4 @@
-// Writing JSON, next to the link engine's small reader (desktop/native/link/src/json.hpp).
+// Writing JSON, next to the link engine's small reader (vendor/link/json.hpp).
 #pragma once
 #include <cmath>
 #include <cstdint>

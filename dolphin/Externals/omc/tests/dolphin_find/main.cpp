@@ -1164,23 +1164,24 @@ static int AccountRetryTests()
     Advance(60);
     tick();
     CHECK(Searching() == !last && attempts == before + !last);
+    return 0;
   };
   Cancel();
   ++waiting;
   tick();
-  not_ready(false);
-  not_ready(false);
+  CHECK(!not_ready(false));
+  CHECK(!not_ready(false));
   reject(R"("code":"notHere")");
   Advance(60);
   tick();
-  not_ready(false);
-  not_ready(false);
-  not_ready(true);
+  CHECK(!not_ready(false));
+  CHECK(!not_ready(false));
+  CHECK(!not_ready(true));
   CHECK(notice == "YouGame isn't ready. Restart the YouGame app, then search again.");
   CHECK(LastResult().text == notice && LastResult().reason == "app_not_ready");
   ++waiting;  // the player searches again
   tick();
-  not_ready(false);
+  CHECK(!not_ready(false));
   return 0;
 }
 

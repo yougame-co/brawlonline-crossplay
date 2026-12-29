@@ -1,6 +1,5 @@
 // host.cpp against a fake site: signing in, the kept sign-in, a ticket, refusals.
-//   c++ -std=c++17 -I engines/native/online/src -I desktop/native/link/src engines/native/online/tests/host_test.cpp \
-//     engines/native/online/src/{host,rooms,together,links}.cpp desktop/native/link/src/json.cpp -o host_test && ./host_test
+// Built and run by tests/run.sh.
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -240,6 +239,39 @@ int main() {
       game.end();
     }
 
+    // A custom button may cancel before the page opens or during the poll.
+    for (bool opening : {false, true}) {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      std::string events;
+      Host game(clock, other, true, [&](const auto& line) { events += line; });
+      game.line(HELLO);
+      other.slow = opening;
+      game.line(R"(yg {"id":2,"type":"signIn"})");
+      other.slow = true;
+      if (!opening) clock.pass(5500);
+      CHECK(!other.later.empty());
+      events.clear();
+      game.line(R"(yg {"id":3,"type":"cancelSignIn"})");
+      CHECK(events.find(R"("re":3,"ok":true,"result":{"cancelled":true})") != std::string::npos);
+      game.line(R"(yg {"id":4,"type":"cancelSignIn"})");
+      CHECK(events.find(R"("cancelled":false)") != std::string::npos);
+      other.answer();
+      other.slow = false;
+      clock.pass(10000);
+      CHECK(other.opened.size() == (opening ? 0u : 1u) && other.secrets[slot].empty());
+      CHECK(events.find("signedIn") == std::string::npos);
+      if (opening) CHECK(events.find(R"("code":"declined")") != std::string::npos);
+      game.line(R"(yg {"id":5,"type":"signIn"})");
+      clock.pass(6000);
+      CHECK(events.find("signedIn") != std::string::npos && !other.secrets[slot].empty());
+      events.clear();
+      game.line(R"(yg {"id":6,"type":"cancelSignIn"})");
+      CHECK(events.find(R"("cancelled":false)") != std::string::npos && !other.secrets[slot].empty());
+      game.end();
+    }
+
     // A longer hold cannot discard approval or overwrite a concurrent sign-in.
     for (bool timeout : {false, true}) {
       Clock clock;
@@ -268,17 +300,29 @@ int main() {
       other.secrets[slot] = site.secrets[slot];
       const std::string player = "https://staging.yougame.co/player/smash/toy@0/42";
       other.secrets[player] = "incomplete";
+      // No refresh response: getting the account voucher takes one offline retry.
+      other.replies.erase("/oauth/token#refresh");
       std::string events;
-      Host game(clock, other, true, [&](const auto& line) { events = line; });
+      Host game(clock, other, true, [&](const auto& line) { events += line; });
       game.line(HELLO);
       game.line(SEAT);
       CHECK(events.find("damaged_player_key") != std::string::npos);
       game.line(R"(yg {"id":3,"type":"repairPlayerKey","profile":"toy@0","seat":0})");
       CHECK(other.secrets[player] == "incomplete" && events.find("badRequest") != std::string::npos);
+      events.clear();
       game.line(R"(yg {"id":4,"type":"repairPlayerKey","profile":"toy@0","seat":0,"confirmed":true})");
       CHECK(events.find(R"("ok":true)") != std::string::npos && other.secrets[player].size() == 64);
+      const auto saved = other.secrets[player];
+      events.clear();
       game.line(SEAT);
-      CHECK(events.find("delegation") != std::string::npos);
+      CHECK(events.find(R"("re":20)") == std::string::npos);
+      clock.pass(1000);
+      CHECK(events.find(R"("re":20,"ok":true)") != std::string::npos);
+      CHECK(events.find(R"("delegation":)") != std::string::npos);
+      CHECK(other.secrets[player] == saved);
+      CHECK(!other.secrets.count("https://staging.yougame.co/player/smash/toy@0/guest"));
+      clock.pass(2000);  // The three-second seat deadline must not answer twice.
+      CHECK(events.find(R"("re":20)") == events.rfind(R"("re":20)"));
       game.end();
     }
 
@@ -311,7 +355,7 @@ int main() {
     said.clear();
     host.line(TICKET);
     CHECK(has("build_replaced") && has("out of date"));
-    // The lookup names the game's version (trimmed) and this machine's system, as the app's does (outside-build.ts),
+    // The lookup names the game's version (trimmed) and this machine's system, as the app's does,
     // so the site can place a copy no build row names and the ticket route can say "update to play online".
     {
       std::string byFile;
@@ -324,10 +368,11 @@ int main() {
     // A ticket, with what the page sends.
     site.replies["/api/native/builds/by-file"] = reply(200, R"({"build_id":"b1"})");
     site.replies["/api/multiplayer/ticket"] = reply(200,
-        R"({"url":"wss://rooms-staging.yougame.co/branch","ticket":"t.t.t","room":null,"queue":"casual","player":{"id":"u-42","name":"Ada"},"secretish":1})");
+        R"({"url":"wss://rooms-staging.yougame.co/branch","ticket":"t.t.t","room":null,"queue":"casual","player":{"id":"u-42","name":"Ada"},"account":"name-of-42","secretish":1})");
     said.clear();
     host.line(TICKET);
     CHECK(has("\"ticket\":\"t.t.t\"") && has("/branch") && has("\"player\":{\"id\":\"u-42\",\"name\":\"Ada\"}") && !has("secretish"));
+    CHECK(has("\"account\":\"name-of-42\""));
     const HttpRequest& r = site.asked.back();
     CHECK(r.bearer == "a1" && r.body.find(R"("native_build":"b1")") != std::string::npos && r.body.find(R"("lobby":{"version":1})") != std::string::npos);
     CHECK(r.body.find(R"("copy_version":"1.0.5-omc.2")") != std::string::npos);
@@ -339,10 +384,26 @@ int main() {
     host.line("yg {\"id\":11,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_fingerprint\":\"" + std::string(64, 'A') + "\"}\n");
     CHECK(site.asked.back().body.find("omc_fingerprint") == std::string::npos);
     // The game's own matchmaker goes on (rooms never pairs two seats with it); a malformed one doesn't.
-    host.line("yg {\"id\":30,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"brawlonline\"}\n");
-    CHECK(site.asked.back().body.find(R"("own_mm":"brawlonline")") != std::string::npos);
-    host.line("yg {\"id\":31,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"Brawl Online\"}\n");
+    host.line("yg {\"id\":30,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"examplegame\"}\n");
+    CHECK(site.asked.back().body.find(R"("own_mm":"examplegame")") != std::string::npos);
+    host.line("yg {\"id\":31,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"Example Game\"}\n");
     CHECK(site.asked.back().body.find("own_mm") == std::string::npos);
+    // Its key goes on only beside it, and only when it is well formed.
+    host.line("yg {\"id\":37,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"examplegame\",\"own_mm_key\":\"start-1\"}\n");
+    CHECK(site.asked.back().body.find(R"("own_mm":"examplegame","own_mm_key":"start-1")") != std::string::npos);
+    for (const char* two : {R"("own_mm":"examplegame","own_mm_key":"Start 1")", R"("own_mm_key":"start-1")"}) {
+      host.line(std::string(R"(yg {"id":38,"type":"mpTicket","players":2,"mode":"unranked",)") + two + "}\n");
+      CHECK(site.asked.back().body.find("own_mm_key") == std::string::npos);
+    }
+    // A host may leave the room's code to the site. A code that is there still has to be right.
+    host.line(R"(yg {"id":39,"type":"mpTicket","players":2,"mode":"unranked","create_room":true})");
+    CHECK(site.asked.back().body.find(R"("create_room":true)") != std::string::npos && site.asked.back().body.find("room_code") == std::string::npos);
+    for (const char* two : {R"("create_room":true,"room_code":"YKFB")", R"("create_room":true,"room_code":"")", R"("room_code":"KFQB")"}) {
+      const auto before = site.asked.size();
+      said.clear();
+      host.line(std::string(R"(yg {"id":40,"type":"mpTicket","players":2,"mode":"unranked",)") + two + "}");
+      CHECK(has("\"code\":\"bad_options\"") && site.asked.size() == before);
+    }
     // A queue Find's session public key goes on too (the site signs it into the go); a malformed one doesn't.
     const std::string session(64, 'b');
     host.line("yg {\"id\":13,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_session\":\"" + session + "\"}\n");
@@ -382,6 +443,32 @@ int main() {
     said.clear();
     host.line("yg " + friendInvite);
     CHECK(has("\"re\":32,\"ok\":true") && site.asked.back().body == posted);
+    // A game's own private room can be for more than two. Only rooms by code, create and Direct are for two.
+    for (int players : {4, 8}) {
+      const auto own = Object().num("id", 34).str("type", "mpTicket").num("players", players).str("mode", "teams")
+          .str("queue", "private").str("room", "abcdefgh").raw("lobby", R"({"version":1})");
+      const auto before = site.asked.size();
+      host.line("yg " + own.text());
+      CHECK(site.asked.size() == before + 1);
+      CHECK(site.asked.back().body == prefix + R"("queue":"casual","players":)" + std::to_string(players) +
+            R"(,"mode":"teams","lobby":{"version":1},"room":"abcdefgh")" + copy + "}");
+      for (const auto& two : {Object().str("room", "YKFB"), Object().flag("create_room", true).str("room_code", "KFQB"),
+                              Object().str("queue", "private").str("direct", "NAME#123")}) {
+        auto ask = Object(two).num("id", 35).str("type", "mpTicket").num("players", players).str("mode", "teams");
+        said.clear();
+        host.line("yg " + ask.text());
+        CHECK(has("\"code\":\"bad_options\"") && site.asked.size() == before + 1);
+      }
+    }
+    {
+      const auto before = site.asked.size();
+      host.line(R"(yg {"id":36,"type":"mpTicket","players":2,"mode":"unranked","queue":"private","room":"abcdefgh"})");
+      CHECK(site.asked.size() == before + 1 && site.asked.back().body.find(R"("queue":"private")") != std::string::npos);
+      CHECK(site.asked.back().body.find(R"("public":false)") != std::string::npos);
+      host.line(R"(yg {"id":37,"type":"mpTicket","players":2,"mode":"unranked","queue":"private","direct":"NAME#123"})");
+      CHECK(site.asked.size() == before + 2 && site.asked.back().body.find(R"("queue":"private")") != std::string::npos);
+      CHECK(site.asked.back().body.find(R"("visibility":"invite")") != std::string::npos);
+    }
     // Invalid invites never fall back to ranked/casual, even with a missing player or queue.
     const auto asks = site.asked.size();
     for (const auto* key : {"queue", "room", "players", "mode", "omc_player", "omc_session", "omc_fingerprint",
@@ -412,6 +499,11 @@ int main() {
     said.clear();
     host.line("yg " + invite);
     CHECK(has("No single game version matches this invite.") && site.asked.size() == asks + 1);
+    // A site that names no account: the field stays missing, never filled in here.
+    site.replies["/api/multiplayer/ticket"] = reply(200, R"({"url":"wss://rooms-staging.yougame.co/branch","ticket":"t.t.t"})");
+    said.clear();
+    host.line(TICKET);
+    CHECK(has("\"ticket\":\"t.t.t\"") && !has("\"account\""));
     said.clear();
     site.replies["/api/multiplayer/ticket"] = accepted;
     host.line("yg " + casual.text());
@@ -428,8 +520,8 @@ int main() {
     // For the pool's build-pair record: this program's hash always, the game's omc HELLO name when the find gave one.
     CHECK(site.asked.back().body.find(R"("copy_sha256":")" + std::string(64, 'a') + "\"") != std::string::npos);
     CHECK(site.asked.back().body.find("copy_build") == std::string::npos);
-    host.line("yg {\"id\":12,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"copy_build\":\"Brawl Online v0.2.15\"}\n");
-    CHECK(site.asked.back().body.find(R"("copy_build":"Brawl Online v0.2.15")") != std::string::npos);
+    host.line("yg {\"id\":12,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"copy_build\":\"Your Game v1.2.3\"}\n");
+    CHECK(site.asked.back().body.find(R"("copy_build":"Your Game v1.2.3")") != std::string::npos);
     host.line("yg {\"id\":13,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"copy_build\":\"" + std::string(257, 'x') + "\"}\n");
     CHECK(site.asked.back().body.find("copy_build") == std::string::npos);
     // An agent test seat's tickets say so, signed in or a guest, so production can refuse it; others' never do.
@@ -486,6 +578,82 @@ int main() {
     host.line(TICKET);
     CHECK(has("\"code\":\"signedOut\"") && site.secrets["https://staging.yougame.co/smash"].empty());
     CHECK(has("{\"push\":{\"type\":\"signedOut\"}}"));  // told at once, not at its next request
+    host.end();
+  }
+  {
+    for (const bool unreadable : {false, true}) {  // The store won't give the sign-in up: the player hears so and stays signed in.
+      Clock clock;
+      Site site;
+      std::string& kept = site.secrets["https://staging.yougame.co/smash"];
+      const std::string original = R"({"refresh":"r1","client":"game-1","id":"u-42","name":"Ada"})";
+      kept = original;
+      const char* OUT = R"(yg {"id":12,"type":"signOut"})";
+      said.clear();
+      Host one(clock, site, true, say);
+      one.line(HELLO);
+      (unreadable ? site.unread : site.failSave) = true;
+      one.line(OUT);
+      CHECK(has("\"re\":12,\"ok\":false") && !has("signedOut") && kept == original && site.asked.empty());
+      CHECK(unreadable ? has(STORE_UNREAD) :
+            has(R"("code":"signOutFailed")") && has("Couldn't sign out on this PC. Try again."));
+      said.clear();
+      clock.pass(5000);
+      one.line(HELLO);
+      CHECK(has("\"signedIn\":true") && !has("{\"push\":{\"type\":\"signedIn\"}}"));
+      site.unread = site.failSave = false;
+      clock.pass(61000);
+      said.clear();
+      one.line(OUT);
+      CHECK(has("\"re\":12,\"ok\":true") && kept.empty() && site.asked.size() == 1 &&
+            site.asked.front().url.find("/oauth/revoke") != std::string::npos);
+      said.clear();
+      clock.pass(10000);
+      one.line(HELLO);
+      CHECK(has("\"signedIn\":false") && !has("{\"push\":{\"type\":\"signedIn\"}}"));
+      one.end();
+    }
+  }
+  {
+    Clock clock;
+    Site store;
+    store.unread = true;
+    Host host(clock, store, true, say);
+    host.line(HELLO);
+    said.clear();
+    host.line(R"(yg {"id":12,"type":"signOut"})");
+    CHECK(has(R"("re":12,"ok":false)") && has(STORE_UNREAD));
+    CHECK(store.saves == 0 && store.asked.empty());
+    host.end();
+  }
+  for (bool replaced : {false, true}) {
+    // A refused cleanup must not resurrect a session the site has ended.
+    Clock clock;
+    Site store;
+    auto& kept = store.secrets["https://staging.yougame.co/smash"];
+    kept = R"({"refresh":"old","client":"game-1","id":"u-42","name":"Ada"})";
+    store.replies["/api/native/builds/by-file"] = reply(200, R"({"build_id":"live"})");
+    store.replies["/oauth/token#refresh"] = reply(400, R"({"error":"invalid_grant"})");
+    Host host(clock, store, true, say);
+    host.line(HELLO);
+    said.clear();
+    store.failSave = true;
+    host.line(TICKET);
+    CHECK(has(R"("code":"signOutFailed")") && !kept.empty());
+    said.clear();
+    const auto requests = store.asked.size();
+    clock.pass(5000);
+    host.line(HELLO);
+    CHECK(has(R"("signedIn":false)") && !has(R"("type":"signedIn")"));
+    const char* out = R"(yg {"id":12,"type":"signOut"})";
+    host.line(out);
+    CHECK(has(R"("code":"signOutFailed")") && !kept.empty());
+    store.failSave = false;
+    if (replaced) kept = R"({"refresh":"other","client":"game-1","id":"u-43","name":"Lee"})";
+    const auto replacement = kept;
+    said.clear();
+    host.line(out);
+    CHECK(has(R"("re":12,"ok":true)") && store.asked.size() == requests);
+    CHECK(replaced ? kept == replacement : kept.empty());
     host.end();
   }
   {
@@ -625,9 +793,9 @@ int main() {
     // An agent test seat (agent_test.hpp): production fails as offline without a request, staging goes through.
     CHECK(productionYouGame("https://yougame.co/api/multiplayer/ticket") && productionYouGame("wss://rooms.yougame.co/x"));
     CHECK(productionYouGame("https://YouGame.co:443") && productionYouGame("https://yougame.example.dev/a"));
-    CHECK(productionYouGame("https://melee.yougame.co/") && productionYouGame("https://yougame.co?x=1"));
+    CHECK(productionYouGame("https://toy.yougame.co/") && productionYouGame("https://yougame.co?x=1"));
     CHECK(!productionYouGame("https://staging.yougame.co/api") && !productionYouGame("wss://rooms-staging.yougame.co/x"));
-    CHECK(!productionYouGame("https://melee-stg.yougame.co/") && !productionYouGame("https://turn.example.com/"));
+    CHECK(!productionYouGame("https://toy-stg.yougame.co/") && !productionYouGame("https://turn.example.com/"));
     CHECK(productionYouGame("https://yougame.co.evil.example/")); // The yougame. prefix alone triggers the guard.
     CHECK(!productionYouGame("https://notyougame.co/") && !productionYouGame("https://rooms.yougame.co.evil.example/"));
     // The user agent: the test mark with a label, and the run's pool tag only with both and only when well formed.

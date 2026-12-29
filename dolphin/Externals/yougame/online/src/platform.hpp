@@ -51,7 +51,7 @@ public:
   virtual void close(int code, const std::string& reason) = 0;
 };
 
-// The datagram section's handles, as values valid in this process (desktop/native/link/src/ring.hpp).
+// The datagram section's handles, as values valid in this process (vendor/link/ring.hpp).
 struct Handles {
   uint64_t section = 0, toApp = 0, toGame = 0;
 };
@@ -115,10 +115,17 @@ public:
   virtual bool openBrowser(const std::string& url) = 0;
   virtual std::string random(size_t bytes) = 0;  // raw bytes
   // Sign-ins and player seeds, in the operating system's own credential store.
+#ifdef BO_YOUGAME_CARD
+  // No persistent account or player key. PlayerKeys caches a new guest in memory.
+  virtual std::string loadSecret(const std::string&) { return {}; }
+  virtual bool secretUnread() const { return false; }
+  virtual bool saveSecret(const std::string&, const std::string&) { return false; }
+#else
   virtual std::string loadSecret(const std::string& name) = 0;
   // The last loadSecret couldn't read the store: it is locked, or the player said no. That isn't "nothing there".
   virtual bool secretUnread() const { return false; }
   virtual bool saveSecret(const std::string& name, const std::string& value) = 0;  // empty: forget it
+#endif
   // Held by one copy of the game at a time, until the last reference goes. Null: another copy has it.
   virtual std::shared_ptr<void> lock(const std::string& name) = 0;
   virtual std::string nativeConfig() { return "{}"; } // yougame-native.json beside the executable

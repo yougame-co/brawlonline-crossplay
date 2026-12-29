@@ -249,15 +249,20 @@ public:
     lobby_.last_winner = winner;
     if (winner < 2)
     {
-      const bool won = ++lobby_.session_wins[winner] == 2;
-      if (ranked_)
+      const bool clinch = ranked_ && lobby_.session_wins[winner] == 1;
+      if (ranked_ && !detail::SetWin(winner, clinch))
       {
-        detail::SetWin(winner, won);
-        if (won)
-        {
-          menu_setup = lobby_;
-          return false;
-        }
+        // Never present a clinch that Native refused. End the link normally,
+        // without inventing a draw, a loss or a set-abort.
+        lobby_.last_winner = 0xff;
+        menu_setup = lobby_;
+        return false;
+      }
+      ++lobby_.session_wins[winner];
+      if (clinch)
+      {
+        menu_setup = lobby_;
+        return false;
       }
     }
     if (!ranked_)
@@ -281,6 +286,7 @@ public:
       bracket.Restore(lobby_);
     }
     games_ = state->games;
+    kit->SecondPick(GameSession::SecondPick(games_));
     if (runback_ && games_ == OmcKitMenu::Games::Open)
     {
       picked_ = last_pick_;
@@ -560,12 +566,15 @@ private:
     const std::span<const u8> bytes(incoming.data(), std::min(n, incoming.size()));
     if (!final && n <= incoming.size())
       s.peer.Accept(bytes, mine.game, 1 - port, ValidCharacter);
-    if (s.TimedOut() || (final && (!s.peer.game || !AgreedPick(bytes, s.peer))) ||
+    const bool timed_out = s.TimedOut();
+    if (timed_out || (final && (!s.peer.game || !AgreedPick(bytes, s.peer))) ||
         (s.peer.stage != 0xff && mine.stage != 0xff && s.peer.stage != mine.stage) ||
         ((s.restart || s.previous_winner == 0xfe) && s.peer.fighter != 0xff &&
          s.peer.fighter != s.previous_peer))
     {
-      detail::EndSet("cancel");
+      // Silence can be a transport failure. Discard the local receipt before
+      // Leave, so the quit callback cannot turn a timeout into a set abort.
+      detail::EndSet(timed_out ? "setup timeout" : "cancel");
       kit->Leave("The players could not agree on the game setup");
       return false;
     }

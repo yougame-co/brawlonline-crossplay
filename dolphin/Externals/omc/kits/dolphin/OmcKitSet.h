@@ -25,11 +25,13 @@ struct SetReceipt
 inline std::mutex set_lock;
 inline SetReceipt receipt;
 inline std::atomic<bool> awaiting_verdict{false};
+inline std::atomic<bool> report_refused{false};
 
 inline void ArmSet(SetReceipt set)
 {
   std::lock_guard guard(set_lock);
   awaiting_verdict = false;
+  report_refused = false;
   receipt = std::move(set);
 }
 
@@ -53,6 +55,8 @@ inline bool SetWin(int port, bool complete)
   const bool taken = done.report(done.id.c_str(), done.winners.data(), done.count) == 1;
   if (done.log)
     done.log(taken ? "shared set: report accepted by library" : "shared set: report refused by library");
+  if (!taken && !done.cup)
+    report_refused = true;
   awaiting_verdict = taken;
   return taken;
 }

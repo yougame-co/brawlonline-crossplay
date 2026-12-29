@@ -1,20 +1,35 @@
 #!/bin/bash
 # Offline only: fake sites, fake app and C ABI/loader; no real platform is instantiated.
 set -e
-# Runs from the online folder: in YouGame's repo the link sources are desktop/native/link/src, in a
-# bundle (yougame-co/yougame-native) they are vendor/link.
 cd "$(dirname "$0")/.."
-N=.; if [ -d vendor/link ]; then L=vendor/link; else L=../../../desktop/native/link/src; fi
+N=.
+L=vendor/link
 O=$(mktemp -d "$PWD/tests/build.XXXXXX"); trap 'rm -rf "$O"' EXIT
 export TMPDIR="$O"
 export CLANG_MODULE_CACHE_PATH="$O/module-cache"
-# An offline fleet snapshot can include an independent git archive of the pinned
+# An offline test copy can include an independent git archive of the pinned
 # include tree in tests/omc-reference. Bundles only need the vendored headers.
 check_abi() {
   c++ -std=c++17 -Wall -Wextra -Werror -I "$1" -fsyntax-only tests/omc1_abi.cpp
   echo "OMC1 status ABI (211fae14): $1 ok"
 }
 check_abi third_party/omc/include
+# Old game sources still compile. Both diagnostics must point at the matching replacement.
+check_friends() {
+  local action
+  for action in add accept; do
+    printf '#include "yougame.h"\nvoid legacy(void) { yg_friends_%s("bo", 0, 0); }\n' "$action" |
+      "$@" -I .. -fsyntax-only -Wdeprecated-declarations - 2>"$O/warning"
+    grep -Fq "Use yg_friends_${action}_with_approval" "$O/warning" || {
+      echo "Missing migration warning for yg_friends_$action"; exit 1;
+    }
+    printf '#include "yougame.h"\nvoid current(void) { yg_friends_%s_with_approval("bo", 1, 0, 0); }\n' "$action" |
+      "$@" -I .. -fsyntax-only -Werror=deprecated-declarations -
+  done
+  echo "friend call migration ($1) ok"
+}
+check_friends cc -std=c99 -x c
+check_friends c++ -std=c++17 -x c++
 reference=${OMC_REFERENCE_INCLUDE:-tests/omc-reference/include}
 if [ -n "${OMC_REFERENCE_INCLUDE:-}" ] || [ -d "$reference" ]; then check_abi "$reference"; fi
 flags=(-DYGONLINE_TEST)
@@ -28,7 +43,7 @@ for src in "$N"/src/{host,site_calls,pool,shared,receipts,rooms,together,links,p
   c++ "${flags[@]}" -std=c++17 -Wall -Wextra -fPIC -fvisibility=hidden -I $N/src -I $N/.. -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L -c "$src" -o "$obj"
   objects+=("$obj")
 done
-for t in host site_calls pool shared rooms together player_key match mesh guest runtime faults receipts; do
+for t in host site_calls pool shared rooms together player_key match mesh signed_teams guest runtime faults receipts; do
   extra=()
   if [ "$t" = pool ]; then extra=("$N/src/online.cpp"); fi
   c++ "${flags[@]}" -std=c++17 -Wall -Wextra -I $N/src -I $N/.. -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L "$N/tests/${t}_test.cpp" "${extra[@]}" "${objects[@]}" -pthread -o "$O/$t"

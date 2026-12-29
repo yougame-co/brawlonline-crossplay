@@ -106,9 +106,9 @@ inline Gprb::Session::Lobby Lobby()
                            (picks_stage && lock.stage_pick == Gprb::Session::NO_STAGE));
   if (!value.setup_ready && (!locked || stage_open) && st->first_pick != std::chrono::steady_clock::time_point{})
   {
-    // Show the existing deadline (session.c SECOND_PICK_US), with two players and with four. There
+    // Show the existing deadline (session.c second_pick_us), with two players and with four. There
     // is no deadline before a player commits, and SELECT never extends it.
-    const auto until = st->first_pick + std::chrono::seconds(60);
+    const auto until = st->first_pick + GameSession::SecondPick(st->games);
     const auto left = std::chrono::ceil<std::chrono::seconds>(until - std::chrono::steady_clock::now());
     if (left.count() > 0)
       value.ready_seconds = static_cast<uint8_t>(left.count());

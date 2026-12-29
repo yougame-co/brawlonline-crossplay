@@ -42,7 +42,7 @@ constexpr Route routes[] = {
   {"gameChatMute", "POST", "/api/games/{game}/chat/mutes", Fields::Mute, Result::Page},
   {"gameChatMutes", "GET", "/api/games/{game}/chat/mutes", Fields::None, Result::Page},
   {"invitesList", "GET", "/api/multiplayer/invites", Fields::None, Result::Invites},
-  // As in game-invites.ts, resolve the id against a fresh list before sending a decision.
+  // As the site does, resolve the id against a fresh list before sending a decision.
   {"invitesAccept", "PATCH", "/api/multiplayer/invites", Fields::Accept, Result::Decision},
   {"invitesDecline", "PATCH", "/api/multiplayer/invites", Fields::Decline, Result::Decision},
 };
@@ -428,6 +428,10 @@ void Host::siteCall(const V& m, SiteDone done, bool poll) {
   });
 }
 
+bool Host::unreadStoreBlocked() const {
+  return (access_.empty() || loop_.now() >= accessUntil_) && platform_.storeRefused(site_ + "/" + slug_);
+}
+
 // Only a game's messagesUnread call starts this feed. A missed deadline stays due, so
 // the session pump makes just one check when a match ends, even after a long set.
 void Host::checkMessages() {
@@ -438,6 +442,7 @@ void Host::checkMessages() {
     push(event);
   }
   if (!inbox_.watching || loop_.now() < inbox_.next || (matchActive && matchActive())) return;
+  if (unreadStoreBlocked()) return;
   siteCall(*json::parse(R"({"type":"messagesUnread"})"), [](Answer, int) {}, true);
 }
 
@@ -454,6 +459,12 @@ void Host::unreadMessages(HttpRequest request, SiteDone done, bool poll) {
     inbox_.next = now + 1;
     inbox_.last = busy;
     return done(busy, 0);
+  }
+  // Starting or resuming the feed can be automatic too. Leave the check due
+  // until a foreground action has successfully read the saved sign-in.
+  if (unreadStoreBlocked()) {
+    if (!inbox_.next) inbox_.next = std::max<int64_t>(1, now);
+    return done(Answer::bad("busy", STORE_UNREAD), 0);
   }
   inbox_.pending = true;
   auto finish = [this, generation = inboxGeneration_, watch = inbox_.watch, done, poll](Answer a, int wait) {
@@ -516,9 +527,6 @@ void Host::unreadMessages(HttpRequest request, SiteDone done, bool poll) {
     }
     done(a, wait);
   };
-  // Automatic checks never re-open a store the player already refused.
-  if (poll && platform_.storeRefused(site_ + "/" + slug_) && (access_.empty() || now >= accessUntil_))
-    return finish(busy, 0);
   siteRequest(std::move(request), false, std::move(finish));
 }
 

@@ -75,7 +75,7 @@ Answer invalid(const std::string& field) {
   a.field = field;
   return a;
 }
-// Mirror together-protocol.ts / local-channel.ts, before any socket or site request.
+// The same checks as the site's and the app's, before any socket or site request.
 std::string check(const V& m) {
   static const std::map<std::string, std::string> fields = {
     {"hello", "|level|kinds|"}, {"ready", "|on|"}, {"here", ""}, {"away", ""}, {"start", ""}, {"leave", ""},

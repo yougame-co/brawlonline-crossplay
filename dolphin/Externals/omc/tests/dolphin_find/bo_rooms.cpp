@@ -13,6 +13,13 @@ static std::string lobby_json, command, target, lobby_mode = "2v2";
 static int64_t revision;
 static std::string hosted_room;
 std::string OmcKitFind::HostedRoom(uint64_t) { return hosted_room; }
+static uint64_t failed_create;
+static bool welcomed;
+bool OmcKitFind::ShowHostedCode(uint64_t gen, const std::string& code)
+{
+  return gen && welcomed && !hosted_room.empty() && code.size() == 4;
+}
+bool OmcKitFind::CreateFailed(uint64_t gen) { return gen && gen == failed_create; }
 static uint64_t closed_generation;
 bool OmcKitFind::RoomClosed(uint64_t gen) { return gen && gen == closed_generation; }
 static int color, starts;
@@ -38,6 +45,8 @@ bool OmcKitFind::RoomCommand(uint64_t, const char* action, int64_t rev, int team
   return accepts;
 }
 
+static bool peer_left = false;
+bool OmcKitFind::RoomPeerLeft() { return peer_left; }
 bool OmcKitFind::GuestDirect()
 {
   ++capability_checks;
@@ -119,6 +128,83 @@ static void CheckBusy(const Online::Rooms::View& host, std::string_view finish)
     CHECK(room.Snapshot(snap) && snap.text == "Waiting for players");
   }
   room.Close();
+  outcome = {};
+}
+
+static void CheckLocal(Online::Rooms::View host)
+{
+  using namespace std::chrono_literals;
+  using namespace Online::Rooms;
+  using namespace OmcKit::PPOM;
+  SharedRooms room;
+  const auto tick = [&](auto elapsed) {
+    return room.Poll(true, &host, false, 1, RoomSearch::Clock::time_point{} + elapsed);
+  };
+  const auto hidden = [&] {
+    Snapshot snap;
+    snap.phase = Phase::In;
+    snap.view = host;
+    CHECK(room.Snapshot(snap) && snap.view->code == host.code);
+    return snap.hide_room_code;
+  };
+  room.OpenLocal(host);
+  CHECK(hidden());
+  tick(0s);
+  const auto first = room.Wait();
+  CHECK(first.generation && first.code == host.code && hidden());
+  outcome.reason = "room_code_taken";
+  failed_create = first.generation + 1;
+  CHECK(!room.RedrawLocalCode(host));
+  failed_create = first.generation;
+  CHECK(room.RedrawLocalCode(host));
+  CHECK(!room.Wait().generation && !room.Take(first.generation, host).generation);
+  CHECK(!tick(1s));
+  const auto retry = room.Wait();
+  CHECK(hidden() && retry.generation && retry.generation != first.generation);
+  CHECK(retry.code == host.code && retry.code != first.code && retry.code.size() == 4);
+  CHECK(host.code.find_first_not_of(RoomLetters) == std::string::npos);
+  CHECK(retry.target_json.find("\"room_code\":\"" + host.code + "\"") != std::string::npos);
+  CHECK(!host.slots[1].open && host.slots[2].open && host.rules->hazard_stages == std::vector<u8>{31});
+  failed_create = retry.generation;
+  pending = false;
+  CHECK(!room.RedrawLocalCode(host));
+  CHECK(std::string_view(tick(2s)) == HostRefusal("room_code_taken"));
+  CHECK(!room.Wait().generation && hidden() && host.code == retry.code);
+  pending = true;
+  room.NativeState(host, false);
+  CHECK(!tick(5min) && !room.Wait().generation);
+  room.Close();
+  failed_create = 0;
+  outcome = {};
+  room.OpenLocal(host);
+  tick(0s);
+  hosted_room = "abc123def456";
+  tick(1s);
+  CHECK(hidden());
+  welcomed = true;
+  tick(2s);
+  CHECK(!hidden());
+  welcomed = false;
+  tick(3s);
+  CHECK(hidden());
+  hosted_room.clear();
+  pending = false;
+  outcome.reason = "unreachable";
+  tick(4s);
+  pending = true;
+  tick(6s);
+  CHECK(room.Wait().target_json.find(R"("room":"abc123def456")") != std::string::npos);
+  outcome.reason = "room_code_taken";
+  failed_create = room.Wait().generation;
+  CHECK(!room.RedrawLocalCode(host) && hidden());
+  room.Close();
+  CHECK(!room.RedrawLocalCode(host) && !tick(10min) && !room.Wait().generation);
+  room.NativeState(host, true);  // A BO mirror never needs a YouGame welcome.
+  tick(0s);
+  failed_create = room.Wait().generation;
+  CHECK(!room.RedrawLocalCode(host) && !hidden());
+  room.Close();
+  failed_create = 0;
   outcome = {};
 }
 
@@ -381,6 +467,12 @@ static void CheckStart(bool teams)
     lobby_json += all ? R"(,"roomReady":["a","b","c","d"],"allRoomReady":true})" :
                         R"(,"roomReady":["b","c","d"],"allRoomReady":false})";
   };
+  // Asked for, but the site's switch is off: no presses are listed and the host's START still starts.
+  lobby(9, 4);
+  command.clear();
+  CHECK(poll(true) == "Starting the game" && command == "start" && starts == 5);
+  poll(false);
+  --starts;
   locks(10, false);
   CHECK(poll(true) == "Ready" && command == "room-ready" && color == 1 && target.empty());
   command.clear();
@@ -412,8 +504,68 @@ static void CheckStart(bool teams)
   starts = 0;
 }
 
+// The other player's own choice reads calmly with their name. A lost link stays the game's red line.
+static void CheckLeave()
+{
+  using namespace Online::Rooms;
+  struct End { const char* reason; bool rooms, calm; };
+  for (const bool host : {true, false})
+    for (const End end : {End{"quit", false, true}, End{"timeout", true, true}, End{"timeout", false, false},
+                          End{"error", false, false}, End{"desync", false, false}, End{"ended", false, false}})
+    {
+      OmcKit::PPOM::SharedRooms room;
+      room.Poll(true);
+      View own;
+      own.host = own.you = 1;
+      own.code = "KFQB";
+      own.rules.emplace();
+      own.ruleset.name = "P+ default";
+      own.slots[0].open = own.slots[1].open = own.slots[0].host = true;
+      own.slots[0].player.emplace().name = "Me";
+      session = {};
+      session.phase = OmcKitMenu::Phase::Connected;
+      session.host = host;
+      session.local_name = "Me";
+      session.peer = "Hands 75";
+      if (host)
+      {
+        room.OpenLocal(own);
+        room.Poll(true, &own);
+      }
+      else
+        CHECK(room.Join("KFQB", true));
+      CHECK(room.Take(room.Wait().generation, host ? std::optional<View>(own) : std::nullopt).generation);
+      Snapshot snap;
+      CHECK(room.Snapshot(snap) && snap.game_active && !snap.ended);
+      session.phase = OmcKitMenu::Phase::Idle;
+      session.driver = OmcKit::DriverState::Over;
+      session.outcome = {OmcKitFind::OMC_MATCH_ENDED, "", {}, {}, end.reason};
+      peer_left = end.rooms;
+      snap = {};
+      CHECK(room.Snapshot(snap) == end.calm && !owned && !room.Playing());
+      if (end.calm)
+      {
+        CHECK(snap.text == "Hands 75 left the room." && !snap.error && snap.ended && !snap.view);
+        room.Poll(true);
+        snap = {};
+        CHECK(room.Snapshot(snap) && snap.ended && snap.text == "Hands 75 left the room.");
+        CHECK(room.Join("BCDF", true));  // a new code starts clean
+        snap = {};
+        CHECK(room.Snapshot(snap) && !snap.ended && snap.text == "Joining room BCDF");
+      }
+      peer_left = false;
+      room.Close();
+    }
+  session = {};
+}
+
 int main(int argc, char** argv)
 {
+  if (argc > 1 && std::string_view(argv[1]) == "--leave")
+  {
+    CheckLeave();
+    return 0;
+  }
   if (argc == 2)
   {
     using namespace OmcKit::PPOM;
@@ -422,6 +574,65 @@ int main(int argc, char** argv)
     session.phase = OmcKitMenu::Phase::Connected;
     session.driver = OmcKit::DriverState::Choosing;
     session.local_name = "Blue";
+    if (std::string_view(argv[1]) == "--signed-teams")
+    {
+      using namespace Online::Rooms;
+      View host;
+      host.host = host.you = 1;
+      host.code = "KFQB";
+      host.mode = Mode::Teams;
+      host.teams = true;
+      host.rules.emplace();
+      host.ruleset.name = "P+ default";
+      host.slots[0].player.emplace().name = "Host";
+      for (auto& seat : host.slots)
+        seat.open = true;
+      room.NativeState(host, true);
+      room.Poll(true);
+      const auto gen = room.Wait().generation;
+      CHECK(gen && room.Wait().seats == 4);
+      controls.signed_teams = controls.host_start = true;
+      lobby_json = R"({"host":"a","self":"a","revision":7,"participants":[)"
+                   R"({"id":"a","port":0,"team":0,"name":"Host","own_mm":true},)"
+                   R"({"id":"b","port":1,"team":0,"name":"B","own_mm":true},)"
+                   R"({"id":"c","port":2,"team":1,"name":"C","own_mm":true},)"
+                   R"({"id":"d","port":3,"team":1,"name":"D","own_mm":true}]})";
+      room.Poll(true, &host, false, 1);
+      CHECK(room.Group() && room.HostStart() && !starts);
+      room.Poll(true, &host, true, 1);
+      CHECK(starts == 1 && revision == 7 && command == "start");
+      auto& group = session.group;
+      group.local = 0;
+      group.roster.n_ports = group.roster.n_peers = 4;
+      group.roster.policy.friends = 1;
+      for (int i = 0; i < 4; ++i)
+      {
+        group.roster.ports[i].port = group.roster.ports[i].peer_id = i;
+        group.roster.ports[i].team_id = i / 2;
+        group.peers[i].name = "Player";
+      }
+      group.roster.policy.friends = 0;
+      CHECK(!room.Take(gen, host).generation && !owned);
+      group.roster.policy.friends = 1;
+      group.roster.n_peers = 2;
+      CHECK(!room.Take(gen, host).generation && !owned);
+      group.roster.n_peers = 4;
+      group.roster.ports[3].peer_id = 2;
+      CHECK(!room.Take(gen, host).generation && !owned);
+      group.roster.ports[3].peer_id = 3;
+      CHECK(room.Take(gen, host).seats == 4 && owned);
+      room.Close();
+      CHECK(!owned && !room.Wait().generation);
+      CHECK(room.Join("KFQB", true));
+      lobby_json.replace(lobby_json.find("self") + 7, 1, "d");
+      group.local = 3;
+      lobby_json.replace(lobby_json.find("true"), 4, "false");
+      room.Poll(true, nullptr, true, 1);
+      CHECK(room.Group() && starts == 1);
+      CHECK(room.Take(room.Wait().generation, {}).seats == 4 && owned);
+      room.Close();
+      return 0;
+    }
     if (std::string_view(argv[1]) == "--ffa")
     {
       CheckStart(false);
@@ -681,6 +892,7 @@ int main(int argc, char** argv)
   for (int i = 0; i < 200; ++i)
     CHECK(!room.Poll(true));
   CHECK(capability_checks == 0);
+  CheckLocal(moved);
   for (const auto* finish : {"ok", "timeout", "no_room"})
     CheckBusy(host, finish);
   private_tickets = false;

@@ -104,6 +104,8 @@ struct Group {
   std::string tags, group;
   std::string teamCase;
   explicit Group(const std::string& name,Equiv eq=Same,bool persistent=false,bool ffa=false,std::string scenario={}):t(name=="hosted" || name=="random"?"4x1":name),room(t.policy[2]),equiv(eq),teamCase(std::move(scenario)) {
+    if (teamCase=="fast") loop.skew=43200000;
+    if (teamCase=="slow") loop.skew=-90000000;
     if (name=="random") {
       room=false;pool="omc-1:pplus-2v2";t.mode="2v2";t.profile="examplegame@0";t.policy={0,0,0,0};
     }
@@ -348,7 +350,7 @@ struct Group {
   }
 };
 
-// Like rooms/src/omc1.ts, bind the exact JSON (including its whitespace) to
+// Like the room server, bind the exact JSON (including its whitespace) to
 // T, then sign a synthetic completed result under that T with all four seats.
 std::string be(uint64_t v,int width) {
   std::string out;
@@ -498,6 +500,19 @@ void textOffers() {
       assert(x.phase()==(scenario=="paired"?"queue":"idle"));
     }
   }
+  // Signed in, on a PC whose own clock is wrong: before the search, and once the match is signed.
+  const auto clockOff=[](Machine& x){
+    assert(x.phase()=="idle" && !x.opens && x.status().str("code")=="clock");
+    assert(x.status().str("error")=="Check your computer's clock, then try again.");
+  };
+  for (const std::string scenario:{"fast","slow"}) {
+    Group g("random",Group::Same,false,false,scenario);
+    for (auto& x:g.a) { clockOff(x); assert(x.asked==1 && !x.tickets && !x.conn); }
+  }
+  {
+    Group g("4x1");prepare(g,1);g.beforeWelcome=true;g.loop.skew=43200000;g.start();
+    for (auto& x:g.a) clockOff(x);
+  }
   {
     Group g("4x1");prepare(g,7);g.revision=1;g.beforeWelcome=true;g.start();
     for (auto& x:g.a) assert(x.phase()=="idle" && x.conn==1 && !x.opens);
@@ -513,7 +528,10 @@ void textOffers() {
     const auto cancelled=Object().str("type","cancelled").str("proposal",std::string(32,'a')).str("reason","didnt-start");
     x.match->line("yg "+Object().raw("push",Object().str("type","net").num("conn",1)
         .str("event","message").str("data",cancelled.text()).text()).text());
-    g.loop.at+=60001;g.pump();
+    g.loop.at+=60001;
+    // Socket 1 returned to the queue. Only the other room times out.
+    x.match->line(R"(yg {"push":{"type":"net","conn":1,"event":"message","data":"{\"t\":\"pong\"}"}})");
+    g.pump();
     assert(x.phase()=="queue" && x.conn==2 && x.asked==1);
     assert(g.a[1].conn==3 && g.a[1].asked==1);
     assert(str(g.a[2].controls.at(0),"reason")=="timeout" && g.a[2].didntStart==1);
@@ -1089,6 +1107,13 @@ int main(int argc,char** argv) {
     g.offer=omcBase64(dump(bad));
     g.startHosted(HostedRoom::Unbalanced);
     for(auto& x:g.a) assert(x.phase()=="idle" && !x.opens);
+  }
+  for(bool ffa:{true,false}) {
+    // 25 minutes fast is past the offer's end. The guest's time is corrected, and here it was right.
+    HostedRoom g(ffa?std::array<int,4>{0,1,2,3}:std::array<int,4>{0,0,1,1},true,ffa);
+    g.loop.skew=1500000;
+    g.startHosted(HostedRoom::Unbalanced);
+    for(auto& x:g.a) assert(x.phase()=="idle" && !x.opens && x.status().str("code")==(x.id?"clock":"other"));
   }
   textOffers();
   // Unpinned and undeclared clients cannot enter an explicit OMC1 pool.

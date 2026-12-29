@@ -340,6 +340,8 @@ void WorkerLoop()
 // Under s_mutex.
 void Enqueue(Job job)
 {
+  if (Config::GetAccountsUrl().empty())
+    return;  // no server to report to
   if (!job.backoff)
     job.backoff = ReportBackoff;
   s_jobs.push_back(std::move(job));
@@ -376,6 +378,8 @@ void EnqueueLeave(const std::string& match_id, const char* kind, bool before_sta
 // Under s_mutex.
 void EnqueueResult()
 {
+  if (Config::GetAccountsUrl().empty())
+    return;  // nobody rates this set: the menus must not wait for a rating
   s_result_pending = true;
   const std::string id = s_match_id;
   Job job{fmt::format("result of {}", id), [id] { return FetchResult(id); }, RESULT_POLLS,
@@ -470,7 +474,7 @@ void OnSessionStart(const Match& match)
         local_port = p.is_local == match.is_host ? 0 : 1;
     }
     GameSetup::Begin(local_port, match.starters, match.stages, mk_clause, ics_clause,
-                     match.mk_ics_strikes, match.bans);
+                     match.mk_ics_strikes);
     // Ranked's in-game ports: the host 0, the joiner 1.
     // (Blind: the opponent's name is "????" in the steps' lines: "Opponent: ???? - Press START".)
     std::array<std::string, GameSetup::MAX_PORTS> names;

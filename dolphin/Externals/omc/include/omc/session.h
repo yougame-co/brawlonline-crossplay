@@ -49,7 +49,7 @@ typedef enum {
                          no new frame for too long), unreachable (see meet_us), error (they broke the contract, or say we did), load (the other
                          player's game didn't finish loading in 120 s), load-here (the other side gave up on
                          this game's load), start (host: at the start 90 s and the guest still hadn't
-                         committed; the guest sees picks; docs/SELECT.md), pick-timeout (we picked, they didn't in 60 s),
+                         committed; the guest sees picks; docs/SELECT.md), pick-timeout (we picked, they didn't in 60 s, or in the time the game gave),
                          picks (they stopped waiting for us), lobby (both picked but no SETUP in 180 s;
                          docs/SELECT.md), refused (the host's setup was refused; the driver). See omc_accept */,
   OMC_SELECT          /* while choosing: data = the other player's newest pick, in the profile's picks format.

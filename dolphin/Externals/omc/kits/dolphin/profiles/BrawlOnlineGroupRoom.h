@@ -21,6 +21,7 @@ struct GroupRoom
   bool has_ready = false, all_ready = false;
   int64_t revision = -1;
   size_t count = 0;
+  bool app_only = false;  // No second BO server to report locks on this card.
   bool mixed = false;
   std::optional<int> command;  // -1 for a team change, otherwise the port to remove
   int team = 0;
@@ -269,11 +270,11 @@ struct RoomStart
       else if (i + 1 == v.you)
         ready[i] = local;
       else
-        ready[i] = !room.bo[i];
+        ready[i] = room.app_only || !room.bo[i];
     }
     // Never infer authority from a display name. All the other BO members
     // must be ready, even if their slots differ between the two rooms.
-    if (native && !room_ready)
+    if (native && !room_ready && !room.app_only)
       for (int i = 0; i < 4; ++i)
       {
         const auto& p = native->slots[i].player;
@@ -292,7 +293,7 @@ struct RoomStart
     if (extra)
       waiting += " +" + std::to_string(extra);
     line.clear();
-    const bool roster_pending = host && !room_ready && room.bo[0] &&
+    const bool roster_pending = host && !room_ready && !room.app_only && room.bo[0] &&
         std::count(room.bo.begin(), room.bo.end(), true) !=
         std::count_if(native->slots.begin(), native->slots.end(), [](const auto& s) { return !!s.player; });
     const bool may_start = host && local && allow && !roster_pending && room.count == 4 &&

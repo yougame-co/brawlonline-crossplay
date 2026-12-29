@@ -61,6 +61,7 @@ void freshSeat() {
     set("YOUGAME_AGENT_FRESH",fresh);
     Seat s;
     const bool isolated=*agent && std::string(fresh)=="1";
+    assert(bool(yg__fresh_agent())==isolated);
     s.site.secrets[key]="saved";
     assert(s.platform->loadSecret(key)==(isolated?"":"saved") && !s.platform->secretUnread());
     assert(s.platform->saveSecret(key,"run") && s.platform->loadSecret(key)=="run");
@@ -86,11 +87,20 @@ void freshSeat() {
     assert(!s.site.reads && !s.site.writes && !s.site.lists && s.site.secrets[key]=="saved");
     m.cancel();
   }
-  set("YOUGAME_AGENT_FRESH","1"); set("YOUGAME_DATA","test-only");
+  namespace fs=std::filesystem;
+  const auto root=fs::temp_directory_path()/"fresh-seat";
+  assert(fs::create_directory(root));
+  set("YOUGAME_AGENT_FRESH","1"); set("YOUGAME_DATA",root.string().c_str());
   Seat isolated;
-  assert(isolated.platform->replayDataDir("user")=="test-only");
+  assert(!relay(nullptr,1,[](void*,const char*,size_t){assert(false);return 0;},nullptr) && !relayUp());
+  assert(isolated.platform->replayDataDir("user")==root.string());
   assert(isolated.platform->listFiles("user/Receipts",".receipt").empty());
-  assert(!isolated.platform->listFiles("test-only/Receipts",".receipt").empty());
+  assert(fs::create_directory(root/"Receipts"));
+  assert(!isolated.platform->listFiles(root.string()+"/Receipts",".receipt").empty());
+  Seat reused;
+  assert(reused.platform->replayDataDir("").empty());
+  assert(reused.platform->listFiles(root.string()+"/Receipts",".receipt").empty() && !reused.site.lists);
+  assert(fs::remove(root/"Receipts") && fs::remove(root));
   isolated.request("https://yougame.co/api/multiplayer/code");
   assert(isolated.status==0 && isolated.site.requests.empty());
   set("YOUGAME_AGENT_FRESH",""); set("YOUGAME_DATA","");

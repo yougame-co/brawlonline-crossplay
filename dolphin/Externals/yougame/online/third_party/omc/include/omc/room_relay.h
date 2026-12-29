@@ -1,6 +1,6 @@
 /* Room relay: a match's packets through YouGame's room, for a pair whose direct link failed.
  *
- * Your build already talks to a YouGame room over its socket (Orca's Finder, the YouGame online library). When
+ * Your build already talks to a YouGame room over its socket (the YouGame online library). When
  * the direct link between the two seats doesn't come up on one side or both, this carries the match through
  * that room instead of failing it: each packet goes out as {"t":"omc","to":<peer>,"d":<base64>} and arrives as
  * {"t":"omc","from":<peer>,"d":<base64>}. The room passes them on and keeps nothing; lost frames are lost, as
@@ -9,7 +9,7 @@
  * You keep the room socket, your phases and your own LINK answers ("does my direct link work"). This file owns
  * the rest: the "relay" capability message, whether the pair can relay (the room's welcome says room.omc, and the
  * other copy sent its capability), the switch and its why, the omc_link the match gets, the room's carrier
- * report, the other player leaving a relayed match, and the log lines. The wire is the same as Orca 0.3.36m's
+ * report, the other player leaving a relayed match, and the log lines. The wire is the same as the original relay’s
  * own, so copies on either side relay to each other.
  *
  * Threads: every omc_rr_* call is the room thread's (the one that reads and writes the room socket). The omc_link
@@ -63,7 +63,7 @@ void omc_rr_peer(omc_room_relay*, const char* peer_id);
 
 /* ---- the decision ---- */
 /* 1 when this pair can relay: the room's welcome said room.omc and the other copy sent its capability. Ask it before
- * you treat a failed direct link as final (Orca: LinkFailed's didnt-start, and peer_left before "a match is ready"):
+ * you treat a failed direct link as final (for example, LinkFailed's didnt-start, and peer_left before "a match is ready"):
  * a pair that can relay settles that in omc_rr_start instead. */
 int omc_rr_can_relay(const omc_room_relay*);
 
@@ -74,7 +74,7 @@ int omc_rr_can_relay(const omc_room_relay*);
  * "peer_silent"), or NULL. Returns:
  *   0  both YES: the direct link carries it. The room gets carrier "direct"; hand the match your direct link.
  *   1  the pair relays: *out is the relay's link, for the match (omc_drv_link, or your own). The room gets carrier
- *      "relay" with its why, from link_close alone as Orca's own relay says it: peer_silent when the link
+ *      "relay" with its why, from link_close alone as the original client’s own relay says it: peer_silent when the link
  *      closed peer_silent, else no_direct.
  *  -1  no direct link and no relay (an older copy, an older rooms Worker, the socket closed): fail the match as
  *      before; omc_rr_fail_reason() says why. */

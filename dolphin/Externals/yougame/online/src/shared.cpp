@@ -93,7 +93,7 @@ bool fileFor(const std::string& file, const V& m, const V& r) {
   const auto release = str(m,"engineRelease");
   const auto head = "contract=omc-0\nprofile=" + str(r,"game") + "\nmode=" + str(r,"mode") +
     "\nfingerprint=" + str(r,"fingerprint") + "\nbuild=shared\n" + (release.empty() ? "" : "engine_release=" + release + "\n");
-  // docs/OMR.md: "OMR0", then chunks of tag (4) | length (u32 BE) | payload: HEAD's tag at 4, length at 8, payload at 12.
+  // A match record starts with "OMR0", then chunks of tag (4) | length (u32 BE) | payload: HEAD's tag at 4, length at 8, payload at 12.
   return file.size() == size_t(m.integer("bytes",1,8 << 20).value_or(0)) && file.size() >= 12 + head.size() &&
     file.compare(0,4,"OMR0") == 0 && file.compare(4,4,"HEAD") == 0 && be32(file,8) == head.size() &&
     file.compare(12,head.size(),head) == 0 && sha256Hex(file) == m.str("sha256");

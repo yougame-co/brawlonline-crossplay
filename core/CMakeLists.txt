@@ -103,3 +103,9 @@ if(TARGET common AND TARGET core)
   target_compile_definitions(brawl_online_core PRIVATE $<TARGET_PROPERTY:core,COMPILE_DEFINITIONS>)
   target_include_directories(brawl_online_core PRIVATE $<TARGET_PROPERTY:core,INCLUDE_DIRECTORIES>)
 endif()
+
+# The YouGame card (dolphin/Source/Core/CMakeLists.txt, BO_YOUGAME_ONLY): only these files differ.
+if(BO_YOUGAME_ONLY)
+  set_property(SOURCE src/Config/OnlineSettings.cpp src/Online/GameBridge.cpp src/Online/OnlineClient.cpp
+    src/Online/Rooms.cpp src/Online/User.cpp APPEND PROPERTY COMPILE_DEFINITIONS BO_YOUGAME_ONLY=1)
+endif()

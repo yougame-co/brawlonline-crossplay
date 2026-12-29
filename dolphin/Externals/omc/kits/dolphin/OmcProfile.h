@@ -13,6 +13,7 @@
 
 #include <any>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -109,6 +110,8 @@ public:
   // Submit from Over, before the next update. OMC waits for final inputs
   // and retracts the submission if the cutoff has to be simulated again.
   virtual bool SkipGame(uint32_t /*frame*/, bool /*runback*/) { return false; }
+  // From Picks: how long the second player may take after the first has picked.
+  virtual void SecondPick(std::chrono::seconds) {}
   // The last pad the fork read for `port` on this computer (OmcKit::Pad), for LocalPads and menus.
   virtual PadState HostPad(int port) const = 0;
   // The ports this computer plays in the match (bit n = port n; 0 before the setup).

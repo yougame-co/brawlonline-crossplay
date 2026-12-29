@@ -252,14 +252,19 @@ std::unique_ptr<Online::SessionBackend> MakeOnlineBackend()
   return std::make_unique<GameplayOnlineBackend>();
 }
 
-bool InOnlineSession()
+bool InCrossPlay()
 {
 #ifdef BO_SHARED_POOL
-  // (A cross-play match has no lobby here: the shared library runs it, from its search to its end.)
-  if (OmcKit::GameSession::Owned())
-    return true;
+  // (It has no lobby here: the shared library runs it, from its search to its end.)
+  return OmcKit::GameSession::Owned();
+#else
+  return false;
 #endif
-  return Machine::IsArmed() || Session::GetLobby().active;
+}
+
+bool InOnlineSession()
+{
+  return InCrossPlay() || Machine::IsArmed() || Session::GetLobby().active;
 }
 
 void RegisterOnlineBackend()

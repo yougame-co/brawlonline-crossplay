@@ -1,4 +1,4 @@
-// Hosted OMC1 rooms (rooms/src/omc1.ts). The lobby revision selects one
+// Hosted OMC1 rooms. The lobby revision selects one
 // immutable offer. Only its signed commit can enter the v4 mesh.
 #include "match.hpp"
 #include "omc_sign.hpp"
@@ -48,13 +48,13 @@ bool privateMode(const V& d,const MatchConfig& config) {
 
 int Match::roomCommand(const char* command,int64_t revision,int team,const char* id) {
   const std::string action=command?command:"", target=id?id:"";
-  const bool start=action=="start";
-  if ((!start && action!="team" && action!="kick" && action!="find-pair") ||
-      (action=="team" ? team<0 || team>1 : team!=0) ||
-      (action=="kick" && target.empty()) || ((start || action=="find-pair") && !target.empty())) return 0;
+  const bool start=action=="start", press=action=="room-ready";
+  if ((!start && !press && action!="team" && action!="kick" && action!="find-pair") ||
+      (action=="team" || press ? team<0 || team>1 : team!=0) ||
+      (action=="kick" && target.empty()) || ((start || press || action=="find-pair") && !target.empty())) return 0;
   std::lock_guard lock(snapshot_);
   if (runningFind_!=requestedFind_ || shownPhase_!="room" || lobbyStatus_.empty()) return 0;
-  if (!lobbyTeams_ && !start && action!="kick") return 0;
+  if (!lobbyTeams_ && !start && !press && action!="kick") return 0;
   const auto view=json::parse(lobbyStatus_);
   if (!view || view->integer("revision",0,maxInteger)!=revision) {
     roomError_="stale_revision";
@@ -66,12 +66,16 @@ int Match::roomCommand(const char* command,int64_t revision,int team,const char*
     if (self!=host) { roomError_="host_only"; return 0; }
     if (!startError_.empty()) { roomError_=startError_; return 0; }
   }
-  if (self!=host && (action!="team" || (!target.empty() && target!=self))) return 0;
+  // Each player presses START for their own seat, only in a room that asked for it.
+  if (press && !view->get("roomReady")) return 0;
+  if (!press && self!=host && (action!="team" || (!target.empty() && target!=self))) return 0;
   if (!target.empty() && std::none_of(seats.begin(),seats.end(),[&](const V& s){return s.str("id")==target;})) return 0;
   auto frame=Object().str("t",start?"omc1-offer":action);
   if (start) {
     frame.num("revision",revision);
     startError_="starting";
+  } else if (press) {
+    frame.flag("ready",team==1).num("revision",revision);
   } else if (action=="find-pair") {
     if (seats.size()!=2 || seats[0].num("team")!=seats[1].num("team")) return 0;
   } else {
@@ -173,6 +177,17 @@ bool Match::hostedLobby(const V& f) {
     std::string list="[";
     for (const auto& row:rows) { if (list.size()>1) list+=','; list+=row.second; }
     auto lobby=Object().num("revision",h.revision).str("host",str(f,"host")).str("self",me_).raw("participants",list+"]");
+    // START presses are separate from acceptance of the signed roster.
+    if (const auto* pressed=f.get("roomReady")) {
+      std::string marks="[";
+      std::set<std::string> seen;
+      for (const auto& v:pressed->array)
+        if (ids.count(v.string) && seen.insert(v.string).second) {
+          if (marks.size()>1) marks+=',';
+          marks+=json::quote(v.string);
+        }
+      lobby.raw("roomReady",marks+"]").flag("allRoomReady",f.flag("allRoomReady")==true && seen.size()==4);
+    }
     const auto& players=f.get("players")->array;
     std::string blocked;
     if (rows.size()!=4 || players.size()!=4 ||
@@ -237,7 +252,7 @@ bool Match::hostedOffer(const V& f) {
   if (!value || bytes.size()>8192 || !unambiguous(*value)) return false;
   const auto& o=*value;
   const auto now=loop_.wall()/1000+guestSkew_;
-  const auto deadline=o.integer("deadline",now+1,maxInteger);
+  const auto deadline=o.integer("deadline",1,maxInteger);
   const auto& mode=active_.selected;
   const auto* d=o.get("declaration");
   const auto* peers=o.get("peers");
@@ -253,7 +268,7 @@ bool Match::hostedOffer(const V& f) {
       !peers || peers->array.size()!=4 || !rows || rows->array.size()!=4 ||
       !ids || ids->array.size()!=4 || !teams || teams->array.size()!=4 ||
       dump(*d->get("portTeams"))!=dump(*teams) ||
-      localSeats_.size()!=1 || localSeats_[0].expiry<uint64_t(now) || findSeed_.size()!=32) return false;
+      localSeats_.size()!=1 || findSeed_.size()!=32) return false;
   const bool ffa=active_.freeForAll();
   const int replay=d->flag("shareReplay")==true;
   if (!d->integer("replay",replay,replay)) return false;
@@ -286,6 +301,7 @@ bool Match::hostedOffer(const V& f) {
   if (!ffa && teamSizes.size()!=2) return false;
   const auto digest=matchHex(omcSha256(roster));
   if (str(o,"rosterHash")!=digest || str(o,"rosterDigest")!=digest) return false;
+  if (*deadline<=now || localSeats_[0].expiry<uint64_t(std::max<int64_t>(now,0))) { clockOff_=!guest(); return false; }
   offerPeers_=h.seats;
   offerDigest_=omcSha256(bytes); // Never hash re-serialized JSON.
   offerRoster_=std::move(roster);
@@ -371,6 +387,12 @@ bool Match::hostedFrame(const V& f,const std::string& kind) {
       }
       return true;
     }
+  }
+  if (roomLobby_ && kind=="command-error" && f.str("action")=="room-ready") {
+    if (f.get("revision") && !f.integer("revision",h.revision,h.revision)) return true;
+    std::lock_guard lock(snapshot_);
+    roomError_="stale_revision";
+    return true;
   }
   if (roomLobby_ && kind=="command-error" && f.str("action")=="ready") {
     // A stale reply may follow several lobby revisions. Only retract an

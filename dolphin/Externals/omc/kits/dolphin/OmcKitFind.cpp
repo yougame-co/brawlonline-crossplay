@@ -1,6 +1,9 @@
 // Find on YouGame for the OMC Dolphin kit (OmcKitFind.h).
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "OmcKitFind.h"
+#if defined(BO_SHARED_POOL) && defined(OMC_KIT_BO_VERSION)
+#include "BoYouGameCard.h"
+#endif
 #include "OmcKitSet.h"
 #if __has_include("OmcKitCup.h")
 #include "OmcKitCup.h"
@@ -43,7 +46,11 @@
 #if OMC_KIT_BRAWL_ONLINE
 #include "BrawlOnline/Online/User.h"
 #include "profiles/BrawlOnlineApp.h"
+#include "profiles/BrawlOnlineCardRanked.h"
 #include "profiles/BrawlOnlineCodes.h"
+#ifdef BO_YOUGAME_CARD
+#include "profiles/BrawlOnlineDirect.h"
+#endif
 #include "profiles/BrawlOnlinePair.h"
 #endif
 #include "omc/archive.h"
@@ -155,6 +162,9 @@ struct Access
 // them. Publish the pending decision before marking a generation seen.
 std::atomic<uint64_t> s_seen_generation{0}, s_pending_generation{0};
 std::atomic<uint64_t> s_other_version{0};
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+bool s_team_signed_out = false;
+#endif
 uint64_t s_connection = 0;
 bool s_refreshing_account = false;  // signedIn arrived before its fresh hello
 Clock::time_point s_guest_after{};  // a site rate limit covers the next generation too
@@ -185,10 +195,13 @@ struct Generation
 // the original options so each attempt takes a fresh driver admission snapshot.
 struct Search
 {
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD)
+  uint64_t direct_offer = 0;
+#endif
   uint64_t generation = 0;  // retained across a queue restart after losing a peer
   std::optional<Race> race;
   std::optional<Race> room_owner;  // keep the room, release each game's driver separately
-  std::string room_error, hosted_room;
+  std::string room_error, hosted_room, reserved_room;
 #if OMC_KIT_POOL_FIRST
   bool pool_first = false;
 #endif
@@ -201,6 +214,9 @@ struct Search
   bool room_closed = false;
   bool code_shared_logged = false;
   bool code_checked = false;  // YouGame's answer named the four letters that were asked for
+  bool team_candidate = false;  // signed app before the four-letter lookup
+  bool team_offered = false;   // private, one-player-per-computer offer at lookup
+  bool signed_teams = false;    // only the private four-computer request
   bool room_retried = false;
   bool paired = false;
   bool cup = false;  // a tournament match's own code, never any other search
@@ -300,6 +316,16 @@ WatchCaps s_watch_caps = WatchCaps::None;
 #endif
 #if OMC_KIT_BRAWL_ONLINE
 std::atomic<bool> s_online_requested{false};
+#ifdef BO_YOUGAME_CARD
+// Poll thread. A ticket or mpCode can report sign-out before the app
+// pushes the change. Only a fresh hello may authorize another search.
+void ClearDirectOffer(bool signed_out = false)
+{
+  OmcKit::PPOM::app_direct_signed_out = signed_out;
+  OmcKit::PPOM::app_direct_offer = 0;
+  OmcKit::PPOM::app_direct_code.Clear();
+}
+#endif
 // YouGame started this game and waits on its pipe. Its hello can carry a tournament code before any search.
 bool AppStarted()
 {
@@ -382,11 +408,19 @@ void StartClient()
     std::lock_guard guard(s_start_lock);
     ReplayRoot();
     config.engine = "omc-dolphin";
-    config.caps = OmcKit::ClientCaps();  // yg_init queues the stdin Stop signal alongside hello
+    // Native .38 sends config.caps just after hello. Keep the common
+    // ClientCaps definition identical across the kit's translation units.
+    const char* client_caps = OmcKit::ClientCaps();
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_DIRECT && YOUGAME_STAGING
+    static const std::string direct_caps = std::string(client_caps) + " omcdirect";
+    if (AppStarted())
+      client_caps = direct_caps.c_str();
+#endif
+    config.caps = client_caps;
     config.on_quit = [](void*) { s_quitting = true; };
     if (s_boot_offline)
     {
-      static const std::string caps = std::string(OmcKit::ClientCaps()) + " replays";
+      static const std::string caps = std::string(client_caps) + " replays";
       config.caps = caps.c_str();
       config.on_replay_request = AppReplay;  // yougame.h advertises replays in hello
       s_watch_caps = WatchCaps::Initial;
@@ -395,17 +429,38 @@ void StartClient()
     // or a "join" push while the game runs (the party moved, an invite accepted). Both run in yg_update,
     // so on Poll's thread.
     config.on_ready = [](void*) {
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+      s_team_signed_out = false;
+#endif
       ++s_connection;
       s_refreshing_account = false;
       ReportAccount(yg_hello_json());
       AppHello(yg_hello_json());
     };
     config.on_player = [](void*) {
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+      s_search.team_candidate = false;
+#endif
       s_refreshing_account = false;
       ReportAccount(yg_hello_json());
       AppHello(yg_hello_json());
     };
     config.on_push = [](void*, const char* type, const char* json) {
+#if OMC_KIT_BRAWL_ONLINE
+      // The launch hello can still name the previous player until the next refresh.
+      if (type && (!std::strcmp(type, "signedOut") || !std::strcmp(type, "accountChanged") ||
+                   !std::strcmp(type, "signInExpired")))
+      {
+        OmcKit::PPOM::ranked_offer = 0;
+#ifdef BO_YOUGAME_CARD
+        ClearDirectOffer(std::strcmp(type, "accountChanged") != 0);
+#if YOUGAME_STAGING
+        s_team_signed_out = true;
+        s_search.team_candidate = false;
+#endif
+#endif
+      }
+#endif
 #if !YG_SIGNED_IN_AUTO_HELLO
       // Earlier SDKs refresh on netReady, but only forward signedIn.
       // Use the same hello with the original game, version and capabilities.
@@ -628,8 +683,109 @@ std::string TopString(const char* json, const char* key)
 std::mutex s_app_lock;
 std::string s_app_site;
 bool s_pin_on_hello = false;  // Poll thread only, before even a launch invite
+#if OMC_KIT_BRAWL_ONLINE
+bool SetsAvailable();
+
+static bool CardOffersRanked(const char* json)
+{
+#if !YOUGAME_STAGING
+  return false;
+#endif
+  if (!AppStarted() || yg_transport_kind() != YG_TRANSPORT_STDIO || !json || !SetsAvailable())
+    return false;
+  int pending = 0, in = 0, app = 0;
+  double version = 0;
+  // Page launches can omit signedIn. A malformed flag must never fall back
+  // to the account from an earlier hello or to a guest placeholder.
+  const auto account = TopString(json, "account");
+  const auto has = [&](const char* field) { return yg_json_raw(json, field, nullptr, 0) >= 0; };
+  const bool identified = has("signedIn") ? yg_json_bool(json, "signedIn", &in) && in : !account.empty();
+  auto site = TopString(json, "siteUrl");
+  if (site.empty())
+  {
+    // AppFields retains the last site across partial hello refreshes.
+    std::lock_guard guard(s_app_lock);
+    site = s_app_site;
+  }
+  if (!identified || account == "guest" ||
+      site == "https://yougame.co" || site == "https://www.yougame.co" ||
+      (has("app") && (!yg_json_bool(json, "app", &app) || !app)) ||
+      (has("playerPending") && (!yg_json_bool(json, "playerPending", &pending) || pending)) ||
+      !yg_json_number(json, "omcNativeRanked", &version) || version != 1)
+    return false;
+  char broker[16]{};
+  yg_json_string(json, "netBroker.mode", broker, sizeof broker);
+  if (std::strcmp(broker, "yougame") && std::strcmp(broker, "internet"))
+    return false;
+  char modes[1024]{};
+  const long length = yg_json_raw(json, "omcMenuModes", modes, sizeof modes);
+  if (length < 2 || size_t(length) >= sizeof modes || modes[0] != '[' || modes[length - 1] != ']')
+    return false;
+  const long count = yg_json_count(json, "omcMenuModes");
+  for (long i = 0; i < count; ++i)
+  {
+    char mode[4]{};
+    const auto path = "omcMenuModes." + std::to_string(i);
+    if (yg_json_string(json, path.c_str(), mode, sizeof mode) == 3 && !std::strcmp(mode, "bo3"))
+      return true;
+  }
+  return false;
+}
+#endif
+
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD)
+static bool CardOffersDirect(const char* json)
+{
+#if YOUGAME_STAGING && YOUGAME_DIRECT && YG_MATCH_ACCOUNT_AUTO
+  if (!AppStarted() || !json || yg_transport_kind() != YG_TRANSPORT_STDIO || !GuestDirect())
+    return false;
+  int flag = 0;
+  double version = 0;
+  const auto site = TopString(json, "siteUrl");
+  const auto has = [&](const char* field) { return yg_json_raw(json, field, nullptr, 0) >= 0; };
+  if (!yg_json_bool(json, "signedIn", &flag) || !flag || TopString(json, "account") == "guest" ||
+      (has("app") && (!yg_json_bool(json, "app", &flag) || !flag)) ||
+      (has("playerPending") && (!yg_json_bool(json, "playerPending", &flag) || flag)) ||
+      !yg_json_number(json, "netBroker.version", &version) || version != 1 ||
+      site == "https://yougame.co" || site == "https://www.yougame.co")
+    return false;
+  char broker[16]{}, modes[1024]{};
+  const long len = yg_json_raw(json, "omcMenuModes", modes, sizeof modes);
+  if (len < 2 || size_t(len) >= sizeof modes || modes[0] != '[' || modes[len - 1] != ']' ||
+      yg_json_string(json, "netBroker.mode", broker, sizeof broker) < 0 ||
+      (std::strcmp(broker, "yougame") && std::strcmp(broker, "internet")))
+    return false;
+  const long count = yg_json_count(json, "omcMenuModes");
+  bool offered = false;
+  for (long i = 0; i < count; ++i)
+  {
+    char mode[16]{};
+    const auto path = "omcMenuModes." + std::to_string(i);
+    const auto n = yg_json_string(json, path.c_str(), mode, sizeof mode);
+    if (n < 0)
+      return false;
+    offered |= n == 6 && !std::strcmp(mode, "direct");
+  }
+  return offered;
+#else
+  return false;
+#endif
+}
+#endif
+
 void AppHello(const char* json)
 {
+#if OMC_KIT_BRAWL_ONLINE
+#ifdef BO_YOUGAME_CARD
+  static uint64_t next_direct_offer = 0;
+  int signed_in = 0;
+  ClearDirectOffer(AppStarted() && json && yg_json_bool(json, "signedIn", &signed_in) && !signed_in);
+  if (CardOffersDirect(json))
+    OmcKit::PPOM::app_direct_offer = ++next_direct_offer;
+#endif
+  static uint64_t next_offer = 0;
+  OmcKit::PPOM::ranked_offer = CardOffersRanked(json) ? ++next_offer : 0;
+#endif
   if (std::string site = TopString(json, "siteUrl"); !site.empty())
   {
     std::lock_guard g(s_app_lock);
@@ -1811,7 +1967,14 @@ void Failed()
 #endif
 #if OMC_KIT_BRAWL_ONLINE
     if (s_search.mode == "direct" && s_search.race)
+    {
+#ifdef BO_YOUGAME_CARD
+      if (code == "signedOut" && s_search.direct_offer &&
+          s_search.direct_offer == OmcKit::PPOM::app_direct_offer.load())
+        ClearDirectOffer(true);
+#endif
       OmcKit::PPOM::direct_refusal.Remember(s_search.race->generation, code);
+    }
 #endif
     // A host can start a new create on no_room. Only the retained
     // machine code from Native is authoritative for that decision.
@@ -1819,7 +1982,9 @@ void Failed()
                        code == "rate" || code == "room_mode" || code == "missing_fingerprint" ||
                        code == "unsupported_version" || code == "search_unavailable" ||
                        code == "busy" || code == "room_closed" || code == "account_required" ||
-                       (code == "no_room" && TopString(status, "code") == code);
+                       (code == "no_room" && TopString(status, "code") == code) ||
+                       (s_search.mode == "create_room" && TopString(status, "code") == code &&
+                        (code == "room_code_taken" || code == "room_host_disabled" || code == "room_host_unavailable"));
     if (known && s_search.mode == "create_room")
       SharedLog("private host declined: " + code + ". Brawl Online room stays open.");
     else if (known && s_search.mode == "room")
@@ -1838,7 +2003,7 @@ void Failed()
 #endif
     if (s_search.group_wait && code == "room_closed")
       s_search.room_closed = true;
-    if (code == "busy")
+    if (code == "busy" || (code == "rate" && s_search.mode == "create_room"))
       s_search.outcome.retry_after_ms = wait_ms;
     if (known)
       s_search.outcome.reason = code;
@@ -1974,6 +2139,7 @@ bool SetsAvailable()
 std::string s_verdict_id;
 Clock::time_point s_check_verdict{};
 bool s_saw_pending = false;
+bool s_signed_set = false;  // the app's BO3, independent of the next search
 bool s_cup_set = false;  // its verdict can come without our report, even after a lost link
 std::string s_cup_code;  // the code that set came from, never logged
 #endif
@@ -1981,6 +2147,13 @@ std::string s_cup_code;  // the code that set came from, never logged
 void CheckSetVerdict()
 {
 #ifdef YG_MATCH_SETS
+  if (s_signed_set && OmcKit::detail::report_refused.exchange(false))
+  {
+    OSD::AddMessage("Couldn't submit the ranked set. Result unconfirmed.",
+                    OSD::Duration::VERY_LONG, OSD::Color::RED);
+    s_signed_set = false;
+    return;
+  }
   if ((!OmcKit::detail::awaiting_verdict && !s_cup_set) || s_verdict_id.empty() ||
       Clock::now() < s_check_verdict || !SetsAvailable())
     return;
@@ -2035,11 +2208,21 @@ void CheckSetVerdict()
   if (verdict == "pending")
   {
     if (!std::exchange(s_saw_pending, true))
+    {
       SharedLog("shared set: pending");
+      if (s_signed_set)
+        OSD::AddMessage("Waiting for ranked set confirmation.", OSD::Duration::NORMAL, OSD::Color::YELLOW);
+    }
   }
-  else if (verdict == "confirmed" || verdict == "void" || verdict == "organizer")
+  else if (verdict == "confirmed" || verdict == "void" || (!s_signed_set && verdict == "organizer"))
   {
     SharedLog("shared set: " + std::string(verdict));
+    if (s_signed_set)
+    {
+      OSD::AddMessage(verdict == "confirmed" ? "Ranked set confirmed." : "Ranked set voided.",
+                      OSD::Duration::VERY_LONG, OSD::Color::YELLOW);
+      s_signed_set = false;
+    }
     OmcKit::detail::awaiting_verdict = false;
   }
 #endif
@@ -2065,6 +2248,10 @@ bool ArmRankedSet()
   s_check_verdict = {};
   s_saw_pending = false;
   s_cup_set = false;
+#if OMC_KIT_BRAWL_ONLINE
+  s_signed_set = s_search.access.route == Route::Account &&
+                 yg_json_raw(s_search.target.c_str(), "own_mm", nullptr, 0) < 0;
+#endif
   OmcKit::detail::ArmSet({id, api->set_report, api->set_abort, SharedLog});
   SharedLog("shared set: best of 3");
   return true;
@@ -2125,6 +2312,7 @@ bool ArmCup()
   s_verdict_id = id;
   s_check_verdict = {};
   s_saw_pending = false;
+  s_signed_set = false;
   s_cup_set = true;
   s_cup_code = TopString(s_search.target.c_str(), "cup");
   char live[201]{};
@@ -2228,7 +2416,8 @@ void HandOver()
   }
   if (!OmcKit::Matched(s_event.ticket, s_event.ticket_len, &link, &s_queued, s_search.journal, source))
   {
-    OmcKit::detail::EndSet("cancel");
+    // Matched already released the link. A failed handoff is not a deliberate void.
+    OmcKit::detail::EndSet("handoff failed");
     Fail("Couldn't start the match: this game can't play it.");
   }
   else
@@ -2538,9 +2727,116 @@ static bool DropKey(std::string& target, const std::string& key)
   return target.find(quoted) == std::string::npos;
 }
 
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+// A broker can exist for a signed-out app. Require a settled app sign-in,
+// including when a code lookup redirects to teams or the driver was loading.
+static bool TeamAccount()
+{
+  if (!AppStarted() || s_team_signed_out || s_search.access.route != Route::Account ||
+      s_search.access.connection != s_connection ||
+      s_refreshing_account || !yg_ready() || !yg_connected() || yg_transport_kind() != YG_TRANSPORT_STDIO)
+    return false;
+  const char* hello = yg_hello_json();
+  int in = 0, pending = 0, app = 0;
+  // The game page supplies a per-game account field instead of signedIn.
+  // Check only its presence. A display name never proves a sign-in.
+  const auto has = [&](const char* field) { return yg_json_raw(hello, field, nullptr, 0) >= 0; };
+  const bool signed_in = has("signedIn") ? yg_json_bool(hello, "signedIn", &in) && in :
+                                           yg_json_string(hello, "account", nullptr, 0) > 0;
+  char broker[16]{};
+  yg_json_string(hello, "netBroker.mode", broker, sizeof broker);
+  return (!std::strcmp(broker, "yougame") || !std::strcmp(broker, "internet")) &&
+         !(yg_json_bool(hello, "app", &app) && !app) &&
+         TopString(hello, "siteUrl") == "https://staging.yougame.co" &&
+         signed_in && TopString(hello, "account") != "guest" &&
+         (!has("playerPending") || (yg_json_bool(hello, "playerPending", &pending) && !pending));
+}
+
+// Only Native's own runtime answer opens signed four-seat codes. No
+// inference from version or lobby.
+static bool TeamTransport()
+{
+#if defined(OMC_KIT_TEST_CLOCK) && defined(OMC_TEST_SIGNED_TEAM_TRANSPORT)
+  return mock_signed_team_transport;
+#elif defined(YG_MATCH_SIGNED_TEAMS)
+  return yg_online_signed_teams() == 1;
+#else
+  return false;
+#endif
+}
+
+static bool TeamOffer()
+{
+  if (!TeamTransport())
+    return false;
+  const char* hello = yg_hello_json();
+  double rooms = 0;
+  if (!hello || !yg_json_number(hello, "omcNativeRooms", &rooms) || rooms != 1)
+    return false;
+  // Only the exact upload's private offer counts. Neither random-2v2 nor
+  // room-2v2-local is an offer of this mode.
+  char list[1024]{};
+  const long size = yg_json_raw(hello, "omcMenuModes", list, sizeof list);
+  if (size < 2 || size_t(size) >= sizeof list || list[0] != '[' || list[size - 1] != ']')
+    return false;
+  const long count = yg_json_count(hello, "omcMenuModes");
+  bool found = false;
+  for (long i = 0; i < count; ++i)
+  {
+    const auto path = "omcMenuModes." + std::to_string(i);
+    char mode[9]{};
+    const auto n = yg_json_string(hello, path.c_str(), mode, sizeof mode);
+    if (n < 0)
+      return false;
+    found |= n == 8 && !std::strcmp(mode, "room-2v2");
+  }
+  return found;
+}
+
+static bool TeamAllowed()
+{
+  return s_search.team_candidate && s_search.team_offered && TeamAccount() && TeamOffer();
+}
+
+static bool CheckTeamRequest()
+{
+  if (TeamAllowed())
+    return true;
+  // A local refusal can precede Search installing its race. Associate
+  // it with this generation to stop the host retrying the refused create.
+  const bool account = s_search.team_candidate && TeamAccount();
+  s_search.generation = s_generation.id;
+  Fail({}, NoticeLog::AlreadyLogged);
+  s_search.outcome.reason = account ? "unsupported_version" : "account_required";
+  s_search.outcome.room_notice = account ? OmcKit::PPOM::BuildRefusal("unsupported_version") :
+                                           "Sign in to YouGame to play 2v2.";
+  return false;
+}
+#endif
+
 static bool SendFind(const char* mode, std::string target)
 {
   s_queued = OmcKit::QueueAdmission();
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD)
+  // Recheck after the game loads and on every retry. Only the app can
+  // broker this ticket. A disconnect never changes it into a guest Find.
+  if (s_search.mode == "direct" && AppStarted())
+  {
+    const auto* hello = yg_ready() && yg_connected() ? yg_hello_json() : nullptr;
+    if (!hello)
+    {
+      Fail("The app disconnected.", NoticeLog::AlreadyLogged);
+      return false;
+    }
+    if (!s_search.shared || !s_search.automatic || s_search.access.route != Route::Account ||
+        s_search.access.connection != s_connection || s_refreshing_account || !s_search.direct_offer ||
+        s_search.direct_offer != OmcKit::PPOM::app_direct_offer.load() || !CardOffersDirect(hello))
+    {
+      Fail("Sign in to YouGame to play Direct.", NoticeLog::AlreadyLogged);
+      return false;
+    }
+  }
+#endif
   if (!SameGameName())
   {
     Fail("The player changed. Search again.");
@@ -2556,6 +2852,39 @@ static bool SendFind(const char* mode, std::string target)
       Fail("Couldn't read the matchmaking options.");
     return false;
   }
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+  if (s_search.shared && s_search.group_wait && s_search.mode != QUEUE &&
+      TopString(target.c_str(), "mode") == "2v2")
+  {
+    if (!CheckTeamRequest())
+      return false;
+    // Use a fresh private ticket even on the same-generation mode retry.
+    // Never copy proposal, guest identity or local-seat fields from a lookup.
+    const bool create = s_search.mode == "create_room";
+    const auto key = create ? "room_code" : "room";
+    const auto code = TopString(target.c_str(), key);
+    const size_t prefix = !create && code.starts_with('Y') ? 1 : 0;
+    const bool alias = code.size() == 4 && code.find_first_not_of(OmcKit::PPOM::RoomLetters, prefix) == code.npos;
+    const bool returning = !create && code.size() >= 6 && code.size() <= 12 &&
+                           code.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") == code.npos;
+    const auto& routes = OmcKit::PPOM::routes;
+    const auto route = std::find_if(std::begin(routes), std::end(routes), [](const auto& r) {
+      return r.enabled && r.mode == Online::Matchmaking::Mode::Twos && r.seats == 4;
+    });
+    if ((!alias && !returning) || route == std::end(routes))
+    {
+      Fail({}, NoticeLog::AlreadyLogged);
+      return false;
+    }
+    target = WithKey(route->Json(), key, JsonString(code, 12));
+    target = WithKey(target, "staging", "true");
+    target = WithKey(target, "guest", "false");
+    target = WithKey(target, "seats", "1");
+    s_search.signed_teams = true;
+    s_search.guest_name.clear();
+    s_search.private_guest = false;
+  }
+#endif
   std::string out = AppFields(target);
   if (s_search.group_wait)
   {
@@ -2573,7 +2902,7 @@ static bool SendFind(const char* mode, std::string target)
 #if OMC_KIT_BRAWL_ONLINE && defined(OMC_KIT_BO_FIND_PAIR) && OMC_KIT_BO_FIND_PAIR
       // Test builds only (OMC_KIT_BO_FIND_PAIR).
       // App invites and room IDs are not a four-letter BO code.
-      if (s_search.shared && TopString(target.c_str(), "mode") == "2v2")
+      if (s_search.shared && !s_search.signed_teams && TopString(target.c_str(), "mode") == "2v2")
       {
         const bool create = s_search.mode == "create_room";
         const auto code = TopString(target.c_str(), create ? "room_code" : "room");
@@ -2694,6 +3023,21 @@ static bool SharedOptions(const char* json, const char*& find_mode)
 #endif
   }
   const bool direct = has("direct") || has("connect_code");
+#ifdef BO_YOUGAME_CARD
+  // A signed Direct target never qualifies as a guest or an ordinary queue.
+  if (has("bo_offer") || (direct && (AppStarted() || has("account"))))
+  {
+#if YG_MATCH_ACCOUNT_AUTO && YOUGAME_STAGING
+    if (AppStarted() && GuestDirect() &&
+        OmcKit::PPOM::IsAppDirect(json, TopString(json, "direct"), OmcKit::PPOM::app_direct_offer.load()))
+    {
+      find_mode = "direct";
+      return true;
+    }
+#endif
+    return false;
+  }
+#endif
   const bool create = has("create_room") || has("room_code");
   const bool join = has("room");
   if (direct || create || join || mode != "unranked")
@@ -2709,6 +3053,8 @@ static bool SharedOptions(const char* json, const char*& find_mode)
     // Only the app's public singles set can have no parallel game search.
     const bool app_set = mode == "bo3" && !has("own_mm") && !direct && !create && !join &&
                          !paired && OmcKit::PPOM::AppOnly(false);
+    if (app_set && has("omc_engine_release"))
+      return false;
     if (!known || (!app_set && TopString(json, "own_mm") != "brawlonline") ||
         direct + create + join + paired > 1)
       return false;
@@ -2767,6 +3113,14 @@ static bool SharedOptions(const char* json, const char*& find_mode)
   return !pool.starts_with("omc-1:") && !pool.starts_with("OMC1:");
 }
 
+// The app sets one of these on a game it starts. Set but empty is the same as not set.
+[[maybe_unused]] static bool LaunchMarked()
+{
+  const char* const stdio = std::getenv("YOUGAME_STDIO");
+  const char* const bridge = std::getenv("YOUGAME_BRIDGE");
+  return (stdio && *stdio) || (bridge && *bridge);
+}
+
 static Access SharedAccess(Generation& seen = s_generation)
 {
 #if OMC_KIT_YG_POOL || OMC_KIT_TEST_ONLINE
@@ -2774,9 +3128,7 @@ static Access SharedAccess(Generation& seen = s_generation)
   if (!yg_online_pool() || !host || !host->relay || !host->heard)
     return {Route::OldLibrary, s_connection};
   const auto transport = yg_transport_kind();
-  const char* launched = std::getenv("YOUGAME_STDIO");
-  const char* bridge = std::getenv("YOUGAME_BRIDGE");
-  const bool stdio = transport == YG_TRANSPORT_STDIO || (launched && *launched) || (bridge && *bridge);
+  const bool stdio = transport == YG_TRANSPORT_STDIO || LaunchMarked();
   const bool connected = yg_ready() && yg_connected();
   const char* hello = connected ? yg_hello_json() : nullptr;
   char mode[16]{};
@@ -2842,7 +3194,7 @@ static bool AppTakesCup()
 // store ("storePending") the code goes out, and only a refusal as a guest asks. Once for each code entered.
 static bool CupSignIn(bool refused)
 {
-#if OMC_KIT_CUP && OMC_KIT_YG_CLIENT
+#if OMC_KIT_CUP && OMC_KIT_YG_CLIENT && !defined(BO_YOUGAME_CARD)
   const char* const hello = yg_hello_json();
   int app = 1, pending = 0;
   if (!yg_ready() || !yg_json_bool(hello, "app", &app) || app || !HelloSignedOut() ||
@@ -2879,6 +3231,19 @@ static bool GuestOptions()
     return false;
   }
   auto& out = s_search.target;
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD)
+  if (s_search.mode == "direct" && AppStarted())
+  {
+    // Drop only the internal offer id. Preserve guest:false and the peer.
+    s_search.direct_offer = OmcKit::PPOM::app_direct_offer.load();
+    if (!s_search.direct_offer || TopString(out.c_str(), "bo_offer") != std::to_string(s_search.direct_offer) ||
+        !DropKey(out, "bo_offer"))
+      return false;
+    s_search.automatic = true;
+    out = WithKey(out, "staging", "true");
+    return true;
+  }
+#endif
   if (!s_search.cup || CupGuest())
     out = WithKey(out, "guest", "true");
   if (room || s_search.automatic)  // a saved sign-in comes before a guest
@@ -3094,14 +3459,20 @@ static bool Attempt()
 #if OMC_KIT_BRAWL_ONLINE
 static bool PrepareGroup()
 {
+#if defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+  // Check before opting into the group driver, including on a typed redirect.
+  if (s_search.shared && s_search.group_wait && s_search.mode != QUEUE &&
+      TopString(s_search.target.c_str(), "mode") == "2v2" && !CheckTeamRequest())
+    return false;
+#endif
   if (s_search.group_wait && !EnableOmc1())
   {
     // Standalone BO can start without an app hello. Use only Native's own
     // environment selection, never a site or issuer supplied in a target.
     bool pinned = false;
 #if OMC_KIT_V4 && OMC_KIT_YG_CLIENT
-    if (yg_transport_kind() != YG_TRANSPORT_STDIO && !std::getenv("YOUGAME_STDIO") &&
-        !std::getenv("YOUGAME_BRIDGE") && TopString(yg_hello_json(), "siteUrl").empty())
+    if (yg_transport_kind() != YG_TRANSPORT_STDIO && !LaunchMarked() &&
+        TopString(yg_hello_json(), "siteUrl").empty())
     {
 #ifdef YOUGAME_STAGING
       constexpr int staging = YOUGAME_STAGING;
@@ -3121,8 +3492,8 @@ static bool PrepareGroup()
 }
 
 #ifdef YG_MATCH_ROOM_LOBBY
-// A 409 took no seat. Keep the original guest identity, alias and BO
-// cancellation callback. Native can redirect a short unranked join to a group room.
+// A 409 took no seat. Keep the alias and BO cancellation callback.
+// Native can redirect a short unranked join to a group room.
 static bool RetryRoomMode(const char* status)
 {
   const auto mode = TopString(status, "room_mode");
@@ -3181,10 +3552,25 @@ static bool StartFind(const char* mode, const char* target_json, bool shared, bo
     s_pending_generation = 0;
     s_generation.StopRetry();
   }
+#ifdef YG_MATCH_SETS
+  // Native exposes only one result. Read it once more before a new search
+  // can replace it, even on the pool path and inside the 250 ms poll window.
+  if (s_signed_set)
+  {
+    s_check_verdict = {};
+    CheckSetVerdict();
+    if (OmcKit::detail::awaiting_verdict.exchange(false))
+      OSD::AddMessage("Previous ranked set still unconfirmed.", OSD::Duration::NORMAL, OSD::Color::YELLOW);
+    s_signed_set = false;
+  }
+#endif
   Reset();
   const bool paired = shared && yg_json_raw(target_json, "pair", nullptr, 0) >= 0;
   const bool cup = shared && TopString(target_json, "mode") == "cup";
-  if (!paired && !cup && s_pool.Installed() && mode && !std::strcmp(mode, QUEUE))
+  // An app-only set must never fall through to the ordinary pool or a guest ticket.
+  const bool app_set = shared && TopString(target_json, "mode") == "bo3" &&
+                       yg_json_raw(target_json, "own_mm", nullptr, 0) < 0;
+  if (!paired && !cup && !app_set && s_pool.Installed() && mode && !std::strcmp(mode, QUEUE))
   {
     s_queued = OmcKit::QueueAdmission();
     using Start = OmcKitPool::detail::Owner::Start;
@@ -3209,6 +3595,13 @@ static bool StartFind(const char* mode, const char* target_json, bool shared, bo
     s_search.shared = true;
     s_search.paired = paired;
     s_search.cup = cup;
+#ifdef BO_YOUGAME_CARD
+    if (cup && yg_transport_kind() != YG_TRANSPORT_STDIO)
+    {
+      Fail("Open the YouGame app to play a tournament match.");
+      return false;
+    }
+#endif
 #if OMC_KIT_CUP
     if (cup)
       OmcKit::Cup::Keep(TopString(target_json, "cup"));  // the way back in, until the match is decided
@@ -3260,6 +3653,13 @@ static bool StartFind(const char* mode, const char* target_json, bool shared, bo
 #endif
   s_search.target = target_json ? target_json : "{}";
 #if OMC_KIT_BRAWL_ONLINE
+#if defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+  if (shared && (s_search.mode == "create_room" || s_search.mode == "room"))
+  {
+    s_search.team_candidate = TeamAccount();
+    s_search.team_offered = s_search.team_candidate && TeamOffer();
+  }
+#endif
   const auto group_mode = TopString(s_search.target.c_str(), "mode");
   s_search.group_wait = shared && (group_mode == "2v2" || group_mode == "ffa");
   if (!PrepareGroup())
@@ -3274,8 +3674,19 @@ static bool StartFind(const char* mode, const char* target_json, bool shared, bo
     return false;
   }
 #endif
-  // Explicit guest Ranked remains compatible with the older guest-only
-  // set protocol. Do not select an account or enter delegated Ranked here.
+#if OMC_KIT_BRAWL_ONLINE
+  if (app_set)
+  {
+    if (!OmcKit::PPOM::ranked_offer.load() || s_search.access.route != Route::Account)
+    {
+      SharedUnavailable("ranked_signed_out");
+      return false;
+    }
+    s_search.target = WithKey(s_search.target, "guest", "false");
+    return Attempt();
+  }
+#endif
+  // A parallel BO search retains the older guest set protocol.
   const bool ranked_set = shared && TopString(s_search.target.c_str(), "mode") == "bo3";
 #if OMC_KIT_BRAWL_ONLINE && YG_MATCH_ACCOUNT_AUTO
   // For the other queues Native checks both the app and the saved game account.
@@ -3443,6 +3854,27 @@ std::string HostedRoom(uint64_t generation)
   return generation && generation == s_search.generation ? s_search.hosted_room : std::string{};
 }
 
+bool ShowHostedCode(uint64_t generation, const std::string& code)
+{
+  if (!generation || generation != s_search.generation || s_search.booting || s_search.retry_at ||
+      s_search.room_closed || s_state == SearchState::Ended || s_state == SearchState::Idle ||
+      s_search.hosted_room.empty() || code.size() != 4 || !Match())
+    return false;
+  // Native withdraws its welcome on a drop, even without a new phase event.
+  // A retained ticket by itself (including an older library) proves nothing.
+  char status[8192]{};
+  const int n = Match()->status(status, sizeof status);
+  int welcomed = 0;
+  return n > 0 && size_t(n) < sizeof status && yg_json_bool(status, "room_welcomed", &welcomed) &&
+         welcomed && TopString(status, "room") == s_search.hosted_room && TopString(status, "room_code") == code;
+}
+
+bool CreateFailed(uint64_t generation)
+{
+  return generation && generation == s_search.generation && s_state == SearchState::Ended &&
+         s_search.mode == "create_room" && s_search.hosted_room.empty() && s_search.reserved_room.empty();
+}
+
 bool RoomClosed(uint64_t generation)
 {
   return generation && generation == s_search.generation && s_search.room_closed;
@@ -3454,6 +3886,7 @@ std::string RoomLobby(uint64_t generation, std::string& mode, RoomControls& cont
   if (!generation || generation != s_generation.id || !s_search.group_wait ||
       s_search.mode == QUEUE || s_search.booting || !Match())
     return {};
+  controls.signed_teams = s_search.signed_teams;
   mode = TopString(s_search.target.c_str(), "mode");
   char status[8192]{}, lobby[4096]{};
   const int n = Match()->status(status, sizeof status);
@@ -3480,10 +3913,23 @@ std::string RoomLobby(uint64_t generation, std::string& mode, RoomControls& cont
   return {};
 }
 
+bool RoomPeerLeft()
+{
+  if (!Match())
+    return false;
+  char status[8192]{};
+  const int n = Match()->status(status, sizeof status);
+  return n > 0 && size_t(n) < sizeof status && !TopString(status, "room_left").empty();
+}
+
 bool RoomCommand(uint64_t generation, const char* command, int64_t revision, int team,
                  const std::string& id)
 {
 #ifdef YG_MATCH_ROOM_LOBBY
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+  if (s_search.signed_teams && !TeamAllowed())
+    return false;
+#endif
   if (generation && generation == s_generation.id && !s_search.room_closed &&
       s_search.group_wait && s_search.mode != QUEUE &&
       yg_online_room_command(command, revision, team, id.empty() ? nullptr : id.c_str()) == 1)
@@ -3544,6 +3990,12 @@ void ShutdownClient()
     drain();
   s_pool.Shutdown();
 #if OMC_KIT_YG_CLIENT
+#if OMC_KIT_BRAWL_ONLINE
+  OmcKit::PPOM::ranked_offer = 0;
+#ifdef BO_YOUGAME_CARD
+  ClearDirectOffer();
+#endif
+#endif
   if (s_client.exchange(false))
     yg_shutdown();
 #endif
@@ -3584,6 +4036,37 @@ void Poll()
 #if OMC_KIT_YG_CLIENT
   if (s_client)
     yg_update();
+#if OMC_KIT_BRAWL_ONLINE
+  if (s_quitting || !yg_connected() || !yg_ready())
+    OmcKit::PPOM::ranked_offer = 0;
+#ifdef BO_YOUGAME_CARD
+  if (s_quitting || !yg_connected() || !yg_ready() || HelloSignedOut())
+  {
+    if (OmcKit::PPOM::app_direct_offer.load())
+      ClearDirectOffer(!s_quitting && yg_connected() && yg_ready() && HelloSignedOut());
+  }
+  else if (const auto offer = OmcKit::PPOM::app_direct_code.TakeRequest())
+  {
+    // SDK replies run on this same thread. Ignore a late answer after a
+    // new request or an account change, even when both accounts can play.
+    static long long code_call = 0;
+    static uint64_t code_offer = 0;
+    code_offer = offer;
+    code_call = yg_call("mpCode", "{}", 15, [](void*, const yg_result* r) {
+      if (code_call <= 0 || r->id != code_call || code_offer != OmcKit::PPOM::app_direct_offer.load())
+        return;
+      if (r->ok)
+        OmcKit::PPOM::app_direct_code.Answer(code_offer, TopString(r->result_json, "code"));
+      else if (r->code && !std::strcmp(r->code, "signedOut"))
+        ClearDirectOffer(true);
+    }, nullptr);
+  }
+  if (Searching() && s_search.mode == "direct" && AppStarted() &&
+      (!s_search.direct_offer || s_search.direct_offer != OmcKit::PPOM::app_direct_offer.load() ||
+       s_search.access.connection != s_connection))
+    Cancel();
+#endif
+#endif
   if (s_read && s_read->startup_request && (!yg_connected() || Clock::now() >= s_read->deadline))
     FinishRead(nullptr, yg_connected() ? "replayRead timeout" : "stdio closed");
   if (s_quitting)
@@ -3597,6 +4080,10 @@ void Poll()
       s_pool.End(s_state != SearchState::Playing);
     return;
   }
+#endif
+#if OMC_KIT_BRAWL_ONLINE && defined(BO_YOUGAME_CARD) && YOUGAME_STAGING
+  if (Searching() && s_search.signed_teams && !TeamAllowed())
+    return Cancel();
 #endif
   if (OmcKit::Watching())
     return;
@@ -3885,8 +4372,17 @@ void Poll()
     {
       const auto alias = TopString(status, "room_code");
       const bool same_code = returning || alias == TopString(s_search.target.c_str(), creating ? "room_code" : "room");
-      s_search.code_checked = s_search.code_checked || same_code;
-      if (!s_search.code_checked && event != YG_MATCH_FAILED && !TopString(status, "room").empty())
+      // Native withholds the creator's alias between reservation and welcome.
+      // A wrong alias, a guest, or a ready match still needs the usual check.
+      int welcomed = 0;
+      const bool withheld = creating && alias.empty() && event != YG_MATCH_READY &&
+                            yg_json_bool(status, "room_welcomed", &welcomed) && !welcomed;
+      const auto id = TopString(status, "room");
+      if (withheld && s_search.reserved_room.empty())
+        s_search.reserved_room = id;
+      const bool wrong_room = !s_search.reserved_room.empty() && !id.empty() && id != s_search.reserved_room;
+      s_search.code_checked = s_search.code_checked || (same_code && !wrong_room);
+      if (!s_search.code_checked && !withheld && event != YG_MATCH_FAILED && !id.empty())
       {
         // Another room, or a site that doesn't know codes. Never wait there for a stranger.
         SharedLog("private room: the answer doesn't name the code, left");
@@ -3900,8 +4396,9 @@ void Poll()
 #endif
         return;
       }
-      if ((creating || s_search.group_wait) && !returning && s_search.hosted_room.empty() && !alias.empty() && same_code)
-        s_search.hosted_room = TopString(status, "room");
+      if ((creating || s_search.group_wait) && !returning && s_search.hosted_room.empty() && !alias.empty() &&
+          same_code && !wrong_room && event != YG_MATCH_FAILED)
+        s_search.hosted_room = id;
       // A long-id return has no alias requirement. Only the matching ticket
       // confirms recovery, never the initial "room" phase or a refusal.
       if (returning && event != YG_MATCH_FAILED && TopString(status, "code").empty() &&
@@ -3954,7 +4451,7 @@ void Poll()
         if (s_search.shared &&
             (!s_search.group_wait || !SameGameName() ||
              !OmcKit::detail::SharedGroup(c, TopString(s_search.target.c_str(), "mode"),
-                                         s_search.mode != QUEUE)))
+                                         s_search.mode != QUEUE, s_search.signed_teams)))
         {
           if (io.done)
             io.done(io.ctx);

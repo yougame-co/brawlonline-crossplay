@@ -3,6 +3,10 @@
 #include <string>
 
 namespace ygonline {
+// The game's own matchmaker name and its key: 1-32 of a-z 0-9 -.
+inline bool ownName(const std::string& name) {
+  return !name.empty() && name.size() <= 32 && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos;
+}
 inline std::string upperCode(std::string code) {
   for (auto& c:code) if (c>='a' && c<='z') c=char(c-'a'+'A');
   return code;
@@ -18,6 +22,10 @@ inline bool externalRoom(const std::string& code) {
 }
 inline bool cupCode(const std::string& code) {
   return code.size()>=6 && code.size()<=12 && code.find_first_not_of("BCDFGHJKLMNPQRSTVWXZ")==std::string::npos;
+}
+// The service decides which game ids are offered for a particular code.
+inline bool opponentGameId(const std::string& game) {
+  return ownName(game);
 }
 inline bool connectCode(const std::string& code) {
   const auto hash=code.find('#');

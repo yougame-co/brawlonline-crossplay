@@ -17,6 +17,9 @@ omc_end_state omc_session_end_state_v4(const omc_session_v4*);
  * locally for up to six seconds awaiting ACCEPT. Older guests need our
  * BARRIER first. The 90 s pick clock still starts at SETUP. */
 void omc_defer_host_setup(omc_session*);
+/* How long the second final pick may take after the first, instead of 60 s. Local only: the other
+ * side keeps its own limit. Any time before it has run out. */
+void omc_session_second_pick(omc_session*, uint32_t us);
 uint32_t omc_session_compared_v4(const omc_session_v4*);
 
 /* Borrowed HELLO field 5, already normalized by the session. */

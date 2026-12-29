@@ -254,9 +254,8 @@ namespace StageLegal {
     // counterpicks on P+'s pages; none: P+'s legal list), as P+'s random keeps to them where the
     // loser picks any stage. This machine's own draw (the menus' random numbers are not the
     // match's), sent as the player's pick.
-    void anyoneRandom()
+    int randomKind()
     {
-        if (OnlineMenu::anyoneSss() != OnlineMenu::ANY_PICKING) return;
         const PPOM::Session& se = PPOM::g_block.session;
         u8 kinds[64];
         int n = 0;
@@ -267,11 +266,18 @@ namespace StageLegal {
         for (u32 i = 0; n == 0 && i < sizeof(PPLUS_LEGAL); i++) {
             if (selectableKind(PPLUS_LEGAL[i])) kinds[n++] = PPLUS_LEGAL[i];
         }
-        if (n == 0) return;
+        if (n == 0) return 0;
         n = withoutLast(kinds, n);
         static u32 seed = 0;
         seed = seed * 1664525u + 1013904223u + PPOM::g_block.debug.frames * 2654435761u;
-        OnlineMenu::anyonePick(kinds[(seed >> 16) % (u32)n], OnlineMatch::sssAsl());
+        return kinds[(seed >> 16) % (u32)n];
+    }
+
+    void anyoneRandom()
+    {
+        if (OnlineMenu::anyoneSss() != OnlineMenu::ANY_PICKING) return;
+        const int kind = randomKind();
+        if (kind) OnlineMenu::anyonePick((u16)kind, OnlineMatch::sssAsl());
     }
 
     // A set's pick (GP_COMPLETE_STEP): {kind, the asl byte, aslHigh} (PPOM::aslWord). A Dolphin
@@ -706,6 +712,8 @@ extern "C" {
             return out;
         }
         s_anyLeave = false;
+        // (the time to pick ran out: the same way out, and the character select draws a stage)
+        if (OnlineMenu::stageTimeUp()) g_onlineStageLost = 1;
         s_lostLeave = g_onlinePickStage && g_onlineStageLost;
         if (s_lostLeave) {
             u32* hovered = (u32*)(task + 0x244);

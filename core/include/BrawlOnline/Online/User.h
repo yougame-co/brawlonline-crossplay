@@ -35,7 +35,7 @@ namespace Online
 #ifdef BRAWL_ONLINE_APP_VERSION
 constexpr char APP_VERSION[] = BRAWL_ONLINE_APP_VERSION;
 #else
-constexpr char APP_VERSION[] = "0.2.77";
+constexpr char APP_VERSION[] = "0.1.0";
 #endif
 
 // The platform this build is published for, sent as `platform` with APP_VERSION: the mm server
@@ -115,6 +115,9 @@ public:
   // Starts the background watcher: AttemptLogin every 500 ms until it succeeds. No-op while one
   // runs.
   void ListenForLogIn();
+  // TEST CARD ONLY (BO_YOUGAME_ONLY): a stand-in for the signed-in account, with the app's public name.
+  // It has no key, and there is no server to send it to.
+  void SetAppPlayer(const std::string& name);
   // Clears the user, deletes user.json and stops the watcher.
   void LogOut();
   // The mm server sends latestVersion with "out of date" errors.

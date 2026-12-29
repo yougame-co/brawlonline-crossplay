@@ -11,7 +11,9 @@ namespace Config
 {
 namespace
 {
+#ifndef BO_YOUGAME_ONLY
 constexpr char DEV_HOST[] = "127.0.0.1";
+#endif
 
 bool IsAsciiDigit(char c)
 {
@@ -25,6 +27,15 @@ bool AllDigits(const std::string& text, size_t max_size)
 }
 }  // namespace
 
+#ifdef BO_YOUGAME_ONLY
+// This build plays through YouGame only (CMake BO_YOUGAME_ONLY): there is no server address, and
+// the getters below answer empty whatever a settings file or the command line says.
+const Info<std::string> ONLINE_MM_HOST{{System::Main, "Online", "MatchmakingHost"}, ""};
+const Info<int> ONLINE_MM_PORT{{System::Main, "Online", "MatchmakingPort"}, 0};
+const Info<bool> ONLINE_USE_DEV_SERVER{{System::Main, "Online", "UseDevServer"}, false};
+const Info<std::string> ONLINE_ACCOUNTS_URL{{System::Main, "Online", "AccountsUrl"}, ""};
+const Info<std::string> ONLINE_DEV_ACCOUNTS_URL{{System::Main, "Online", "DevAccountsUrl"}, ""};
+#else
 const Info<std::string> ONLINE_MM_HOST{{System::Main, "Online", "MatchmakingHost"},
                                        "mm.brawlonline.net"};
 const Info<int> ONLINE_MM_PORT{{System::Main, "Online", "MatchmakingPort"}, 43113};
@@ -33,6 +44,7 @@ const Info<std::string> ONLINE_ACCOUNTS_URL{{System::Main, "Online", "AccountsUr
                                             "https://brawlonline.net"};
 const Info<std::string> ONLINE_DEV_ACCOUNTS_URL{{System::Main, "Online", "DevAccountsUrl"},
                                                 "http://127.0.0.1:8080"};
+#endif
 
 const Info<bool> ONLINE_FORCE_NETPLAY_PORT{{System::Main, "Online", "ForceNetplayPort"}, false};
 const Info<int> ONLINE_NETPLAY_PORT{{System::Main, "Online", "NetplayPort"}, 2626};
@@ -76,6 +88,27 @@ const Info<bool> ONLINE_REPLAY_MONTHLY_FOLDERS{{System::Main, "Online", "ReplayM
                                               true};
 const Info<bool> ONLINE_SEEK_BAR_COLLAPSED{{System::Main, "Online", "SeekBarCollapsed"}, false};
 
+#ifdef BO_YOUGAME_ONLY
+std::string GetMatchmakingHost()
+{
+  return {};
+}
+
+int GetMatchmakingPort()
+{
+  return 0;
+}
+
+std::string GetMatchmakingHost6()
+{
+  return {};
+}
+
+std::string GetAccountsUrl()
+{
+  return {};
+}
+#else
 std::string GetMatchmakingHost()
 {
   return Get(ONLINE_USE_DEV_SERVER) ? std::string(DEV_HOST) : Get(ONLINE_MM_HOST);
@@ -112,6 +145,7 @@ std::string GetAccountsUrl()
     url.pop_back();
   return url;
 }
+#endif
 
 std::optional<u32> ParseIpv4(const std::string& text)
 {

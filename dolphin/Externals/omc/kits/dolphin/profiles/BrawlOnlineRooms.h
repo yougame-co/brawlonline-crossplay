@@ -10,6 +10,8 @@
 #include "OmcKitPool.h"
 #include "OmcKitSession.h"
 
+#include <random>
+
 namespace OmcKit::PPOM
 {
 class SharedRooms
@@ -36,6 +38,29 @@ public:
   }
   bool Hosting() const { return search_.Hosting(); }
   const SharedTarget& Wait() const { return search_.Wait(); }
+
+  // Only a locally created YouGame room owns its letters. A BO mirror
+  // must keep advertising the original BO code, even after a collision.
+  void OpenLocal(View& room)
+  {
+    local_ = can_redraw_ = true;
+    room.code = LocalCode();
+    NativeState(room, true);
+  }
+
+  bool RedrawLocalCode(View& room)
+  {
+    if (!can_redraw_ || !Hosting() || guest_ || Playing() || Group() || room.you != 1 || room.host != 1 ||
+        room.code != created_ || Wait().code != created_ || !OmcKitFind::CreateFailed(Wait().generation) ||
+        OmcKitFind::LastResult().reason != "room_code_taken")
+      return false;
+    can_redraw_ = false;
+    room.code = LocalCode(created_);
+    NativeState(room, true);  // retire this generation without recreating the player's seats or rules
+    return true;
+  }
+
+  bool ShowingLocalCode() const { return show_code_; }
 
   // Re-evaluate on every BO state, including a join during HELLO. Only a
   // room we created may be advertised, never one inherited on host leave.
@@ -76,6 +101,7 @@ public:
 
   void NativeLeft()
   {
+    show_code_ = can_redraw_ = false;
     created_.clear();
     host_notice_.clear();
     incompatible_ = false;
@@ -84,6 +110,8 @@ public:
 
   void Close()
   {
+    local_ = can_redraw_ = false;
+    ended_ = false;
     join_notice_.clear();
     NativeLeft();
     ResetMirror();
@@ -117,9 +145,17 @@ public:
                    Clock::time_point now = Clock::now())
   {
     enabled_ = enabled;
+    show_code_ = local_ && enabled && Hosting() && OmcKitFind::ShowHostedCode(Wait().generation, created_);
     if (OmcKitFind::RoomClosed(Wait().generation))
     {
       const bool host = Hosting() && !guest_;
+      if (host && local_)
+      {
+        incompatible_ = true;
+        Withdraw();  // the local view still exists, with its letters hidden
+        host_notice_ = HostRefusal("room_closed");
+        return host_notice_.c_str();
+      }
       Close();
       if (host)
       {
@@ -147,11 +183,15 @@ public:
     {
       const auto hosted = OmcKitFind::HostedRoom(Wait().generation);
       if (!hosted.empty())
+      {
+        can_redraw_ = false;
         host_notice_.clear();
+      }
       search_.Confirm(hosted);
     }
     if (Wait().generation && (!enabled || !OmcKitPool::Pending(Wait().generation)))
     {
+      can_redraw_ = false;  // a later recovery or re-create is never the original attempt
       group_ = {};
       start_ = {};
       controls_ = {};
@@ -174,10 +214,15 @@ public:
       }
       // Why players of other games can't join this lobby, in YouGame's own words. Brawl Online's
       // players still can, so it is an ordinary status line and appears once.
-      const auto refused = enabled && !guest_ ? OmcKitFind::LastResult().room_notice : std::string{};
+      const auto& result = OmcKitFind::LastResult();
+      const bool create = local_ && enabled && OmcKitFind::CreateFailed(Wait().generation);
+      const auto refused = create ? HostRefusal(result.reason) :
+                           enabled && !guest_ ? result.room_notice : std::string{};
       const bool news = !refused.empty() && refused != host_notice_;
       host_notice_ = refused;
-      if (enabled && BuildRefusal(OmcKitFind::LastResult().reason))
+      if ((enabled && BuildRefusal(result.reason)) ||
+          (create && (result.reason == "room_code_taken" || result.reason == "room_host_disabled" ||
+                      result.reason == "room_host_unavailable" || result.reason == "account_required")))
       {
         // BO can update the roster many times. A guest mirroring a BO
         // seat must also stay off this copy until leaving the room.
@@ -185,7 +230,6 @@ public:
         Withdraw();
         return news ? host_notice_.c_str() : nullptr;
       }
-      const auto& result = OmcKitFind::LastResult();
       search_.Retry(now, result.reason, result.retry_after_ms);
       if (news)
         return host_notice_.c_str();
@@ -221,15 +265,16 @@ public:
         }
         start_.Update(group_, Hosting() ? native : nullptr, Wait().generation, ready && game == game_,
                       group_.revision > played_ && editing_ != group_.revision, controls_.error,
-                      controls_.room_ready, now);
+                      // The site can leave START to the host alone. Its lobby then lists no presses.
+                      controls_.room_ready && group_.has_ready, now);
       }
     }
     return nullptr;
   }
 
-  bool Join(const std::string& code)
+  bool Join(const std::string& code, bool any = false)
   {
-    if (!enabled_ || !OmcKitFind::GuestDirect() || !search_.Join(code))
+    if (!enabled_ || !OmcKitFind::GuestDirect() || !search_.Join(code, any))
       return false;
     join_notice_.clear();
     return true;
@@ -333,8 +378,21 @@ public:
       const auto session = GameSession::Read();
       if (!session || session->phase != OmcKitMenu::Phase::Connected)
       {
+        // Only a departure the other player chose is calm. Every other end is a lost connection.
+        const bool left = (session && session->outcome.reason == "quit") || OmcKitFind::RoomPeerLeft();
+        const auto name = view_->slots[view_->you == 1 ? 1 : 0].player->name;
         Close();
-        return false;
+        if (!left)
+          return false;
+        join_notice_ = name + " left the room.";
+        ended_ = true;
+        snap.phase = Online::Rooms::Phase::None;
+        snap.view.reset();
+        snap.game_active = false;
+        snap.text = join_notice_;
+        snap.error = false;
+        snap.ended = true;
+        return true;
       }
       snap.phase = Online::Rooms::Phase::In;
       snap.view = view_;
@@ -361,7 +419,9 @@ public:
       // Leave START available to enter a new code. This is an ordinary
       // room status line, with no error colour, sound or OSD.
       snap.text = join_notice_;
+      snap.ended = ended_;
     }
+    snap.hide_room_code = local_ && !show_code_;
     return true;
   }
 
@@ -420,8 +480,20 @@ public:
   }
 
 private:
+  static std::string LocalCode(std::string_view previous = {})
+  {
+    std::random_device random;
+    std::string code;
+    for (int i = 0; i < 4; ++i)
+      code += RoomLetters[random() % RoomLetters.size()];
+    if (code == previous)
+      code.back() = RoomLetters[(RoomLetters.find(code.back()) + 1) % RoomLetters.size()];
+    return code;
+  }
+
   void ResetMirror()
   {
+    show_code_ = false;
     host_timeout_ = false;
     if (Group() && view_)
     {
@@ -472,6 +544,15 @@ private:
     auto next = group_;
     if (!next.Read(json, Wait().code, mode, Hosting() ? native_count_ : 0))
       return false;
+    if (controls_.signed_teams && next.view.teams)
+    {
+      if (Hosting() && (guest_ || native_count_ != 1))
+        return false;
+      // own_mm names the game, not a second roster. This card has no BO
+      // server. Only the signed YouGame lobby knows the other three seats.
+      next.app_only = true;
+      next.mixed = next.count > 1;
+    }
     if (controls_.host_start && next.view.teams && group_.revision > played_)
       for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 4; ++j)
@@ -492,9 +573,11 @@ private:
   OmcKitFind::RoomControls controls_;
   RoomStart start_;
   int64_t editing_ = -1;
+  bool ended_ = false;  // join_notice_ closes a room this player was in
   bool team_changed_ = false;
   std::string native_code_, mode_ = "unranked", lobby_;
   bool guest_ = false, incompatible_ = false;
+  bool local_ = false, can_redraw_ = false, show_code_ = false;
   size_t native_count_ = 0;
   int64_t played_ = -1;
   unsigned game_ = 1;

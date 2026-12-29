@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <random>
 
 #include <fmt/format.h>
 #include <picojson.h>
@@ -17,6 +18,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/StringUtil.h"
 #include "Common/Thread.h"
+#include "BrawlOnline/Online/RoomMessages.h"
 #include "BrawlOnline/Rollback/PeerData.h"
 
 namespace Online
@@ -94,6 +96,29 @@ Version ParseVersion(const std::string& text)
     v.numbers[i] = std::strtol(parts[i].c_str(), nullptr, 10);
   return v;
 }
+
+#ifdef BO_YOUGAME_ONLY
+// This build's own connect code for Direct: made up once, and kept beside the player's other online files.
+std::string CardConnectCode(const std::string& user_json_path)
+{
+  const std::string path = user_json_path.substr(0, user_json_path.find_last_of("/\\") + 1) + "card-code.txt";
+  std::string kept;
+  if (File::ReadFileToString(path, kept))
+  {
+    if (const auto code = Rooms::NormalizeConnectCode(std::string(StripWhitespace(kept))))
+      return *code;
+  }
+  constexpr char LETTERS[] = "BCDFGHJKLMNPQRSTVWXZ";
+  std::random_device random;
+  std::string code;
+  for (int i = 0; i < 4; ++i)
+    code += LETTERS[random() % (sizeof(LETTERS) - 1)];
+  code += '#' + std::to_string(1 + random() % 999);
+  File::CreateFullPath(path);
+  File::WriteStringToFile(path, code);
+  return code;
+}
+#endif
 }  // namespace
 
 int CompareVersions(const std::string& a, const std::string& b)
@@ -110,6 +135,10 @@ int CompareVersions(const std::string& a, const std::string& b)
 User::User(std::string user_json_path, std::string accounts_url)
     : m_user_json_path(std::move(user_json_path)), m_accounts_url(std::move(accounts_url))
 {
+#ifdef BO_YOUGAME_ONLY
+  SetAppPlayer("Challenger");
+  m_info.connect_code = CardConnectCode(m_user_json_path);
+#endif
 }
 
 User::~User()
@@ -124,8 +153,21 @@ std::vector<std::string> User::GetDefaultChatMessages()
   return {DEFAULT_CHAT_MESSAGES.begin(), DEFAULT_CHAT_MESSAGES.end()};
 }
 
+#ifdef BO_YOUGAME_ONLY
+void User::SetAppPlayer(const std::string& name)
+{
+  std::lock_guard lk(m_mutex);
+  m_info.uid = "yougame-card";
+  m_info.display_name = name;
+}
+#endif
+
 bool User::AttemptLogin()
 {
+#ifdef BO_YOUGAME_ONLY
+  // Played without a Brawl Online account: a user.json left in the folder is not even opened.
+  return false;
+#else
   std::string contents;
   if (!File::ReadFileToString(m_user_json_path, contents))
     return false;  // Not logged in yet (the file does not exist).
@@ -158,6 +200,7 @@ bool User::AttemptLogin()
 
   FetchFromServer(uid);
   return true;
+#endif
 }
 
 void User::FetchFromServer(const std::string& uid)
@@ -221,6 +264,7 @@ void User::FetchFromServer(const std::string& uid)
 
 void User::ListenForLogIn()
 {
+#ifndef BO_YOUGAME_ONLY
   // Slippi's UserInfoWatcher::watch_for_login: no-op while a watcher runs.
   if (m_watching.load())
     return;
@@ -242,6 +286,7 @@ void User::ListenForLogIn()
     }
     m_watching = false;
   });
+#endif
 }
 
 void User::StopWatcher()

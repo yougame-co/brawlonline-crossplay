@@ -44,6 +44,10 @@
 #include "BrawlOnline/Online/MatchRules.h"
 #include "BrawlOnline/Online/OnlineClient.h"
 #include "SharedPool.h"
+#ifdef BO_YOUGAME_ONLY
+#include "profiles/BrawlOnlineCardRanked.h"
+#include "profiles/BrawlOnlineDirect.h"
+#endif
 #include "BrawlOnline/Online/Ranked.h"
 #include "BrawlOnline/Online/RecentCodes.h"
 #include "BrawlOnline/Online/Rooms.h"
@@ -207,8 +211,8 @@ constexpr u32 L_LOCK_ASL_HIGH = 0x1A0;
 constexpr u32 L_STANDARD = 0x1A1;
 // (still v15) what cross-play is on (ppom.h Local.crossPlay, match_camera.h).
 constexpr u32 L_CROSS_PLAY = 0x1A2;
-// (still v15) 1 = a tournament code is ready for the next code box (ppom.h Local.codeReady).
-constexpr u32 L_CODE_READY = 0x1A3;
+// (still v15) 1 = tournament codes work here, 2 = and one is ready for the next code box (ppom.h Local.cupCodes).
+constexpr u32 L_CUP_CODES = 0x1A3;
 constexpr u8 CROSS_PLAY_MATCH = 1 << 0, CROSS_PLAY_SET = 1 << 1;
 using CssPick = std::array<u8, 4>;  // present, CSS id, costume (including alt), slot colour
 constexpr u32 PX_V9 = static_cast<u32>(Gprb::Session::PORT_EXTRA_V9_SIZE);
@@ -284,9 +288,6 @@ constexpr u32 SPX_BRAWL_RULES = 0x26;
 // The next: the rules' ledge grab limit (MatchRules::ledge_grab_limit; ppom.h
 // Special.ledgeGrabLimit; SESSION_LEDGE_GRAB_LIMIT).
 constexpr u32 SPX_LEDGE_GRAB_LIMIT = 0x29;
-// The next: Lucario's 999% taunt is off (MatchInfo::no_max_aura; ppom.h Special.noMaxAura).
-constexpr u32 SPX_NO_MAX_AURA = 0x2A;
-static_assert(0x2C0 + SPX_NO_MAX_AURA == SESSION_NO_MAX_AURA);
 static_assert(SPX_BRAWL_RULES + BRAWL_RULES_SIZE <= SPX_LEDGE_GRAB_LIMIT &&
               0x2C0 + SPX_LEDGE_GRAB_LIMIT == SESSION_LEDGE_GRAB_LIMIT);
 // v9: ppom.h PortExtra per in-game port (Gprb::Session::PortExtra's first PX_V9 bytes).
@@ -961,12 +962,19 @@ Response MatchStateResponse(const Client::MatchState& ms, bool just_started)
                  state == Matchmaking::State::Matchmaking && !ms.match && ms.other_version;
   WriteU16Text(r.payload, MS_PEER_NAME, peer_name, NAME_LEN);
   WriteU16Text(r.payload, MS_PEER_CODE, peer_code, CODE_LEN);
-  if (state == Matchmaking::State::ErrorEncountered)
+  // An unanswered Direct choice carries its generation in the unused error text.
+  if (ms.direct_question)
+  {
+    r.payload[3] = 3;
+    for (unsigned i = 0; i < 8; ++i)
+      r.payload[MS_ERROR + i] = static_cast<u8>(ms.direct_question >> (56 - 8 * i));
+  }
+  else if (state == Matchmaking::State::ErrorEncountered)
     WriteU16Text(r.payload, MS_ERROR, error, ERROR_LEN);
   else if (!ms.cup_line.empty())
     WriteU16Text(r.payload, MS_ERROR, ms.cup_line, ERROR_LEN);
-  r.summary = fmt::format("GET_MATCH_STATE mmState={} ({}) peer='{}' '{}'{}", u8(state),
-                          Matchmaking::StateName(state), peer_name, peer_code,
+  r.summary = fmt::format("GET_MATCH_STATE mmState={} ({}){}", u8(state),
+                          Matchmaking::StateName(state),
                           state == Matchmaking::State::ErrorEncountered ?
                               fmt::format(" error='{}'", error) :
                               std::string());
@@ -981,7 +989,9 @@ Response OnlineStatusResponse()
   const UserInfo info = user.GetUserInfo();
   const AppState state = user.GetAppState();
   r.payload[0] = static_cast<u8>(state);
-#ifdef BO_SHARED_POOL
+#ifdef BO_YOUGAME_ONLY
+  r.payload[0] = OmcKit::PPOM::CardMenuState();
+#elif defined(BO_SHARED_POOL)
   // Status 3 opens public singles and the cup keypad. Tournament matches don't use the BO server,
   // so a game started from the YouGame app keeps their keypad when an update is required.
   if (state == AppState::UpdateRequired && OmcKit::PPOM::AppOnly(false))
@@ -990,7 +1000,11 @@ Response OnlineStatusResponse()
   if (state != AppState::LoggedOut)
   {
     WriteU16Text(r.payload, OS_NAME, info.display_name, NAME_LEN);
-    WriteU16Text(r.payload, OS_CODE, info.connect_code, CODE_LEN);
+#ifdef BO_YOUGAME_ONLY
+    // The local guest code does not identify the signed app account.
+    if (!OmcKit::PPOM::AppOnly(false))
+#endif
+      WriteU16Text(r.payload, OS_CODE, info.connect_code, CODE_LEN);
   }
   const std::u16string& tag = LastTag();
   TagCheck::MayShow(tag);  // asked ahead: the CSS picks this tag, and the lock-in needs the answer
@@ -999,8 +1013,7 @@ Response OnlineStatusResponse()
     r.payload[OS_LAST_TAG + 2 * k] = static_cast<u8>(tag[k] >> 8);
     r.payload[OS_LAST_TAG + 2 * k + 1] = static_cast<u8>(tag[k]);
   }
-  r.summary = fmt::format("GET_ONLINE_STATUS state={} name='{}' code='{}' tag='{}'", u8(state),
-                          info.display_name, info.connect_code, UTF16ToUTF8(tag));
+  r.summary = fmt::format("GET_ONLINE_STATUS state={}", u8(state));
   return r;
 }
 
@@ -1012,14 +1025,21 @@ Response FindOpponent(const Core::CPUThreadGuard& guard, u32 payload, std::strin
   const u8 costume = R8(guard, payload + 2);
   const u8 team = R8(guard, payload + 3);
   std::string code = ReadCode(guard, payload + FO_CODE);
+  *request = fmt::format("FIND_OPPONENT mode={} char={:#x} costume={} team={}", mode,
+                         locked_char, costume, team);
+  const bool answering = mode == u8(Matchmaking::Mode::Direct) && !code.empty() && team != 0;
   // A tournament match code comes in its own field and is never logged.
   if (mode == u8(Matchmaking::Mode::Direct) && code.empty())
     code = ReadCode(guard, payload + FO_CUP_CODE, CUP_CODE_LEN);
-  *request = fmt::format("FIND_OPPONENT mode={} char={:#x} costume={} team={}", mode,
-                         locked_char, costume, team);
 
   Client::SearchOptions options;
   options.settings.mode = static_cast<Matchmaking::Mode>(mode);
+  if (answering)
+  {
+    options.direct_source = team;
+    for (unsigned i = 0; i < 4; ++i)
+      options.direct_question = (options.direct_question << 16) | R16(guard, payload + FO_CUP_CODE + 2 * i);
+  }
   // 2v2 (docs/design/2v2.md): the code is the player's party's (a room code), or none.
   if (mode == u8(Matchmaking::Mode::Direct) || mode == u8(Matchmaking::Mode::Teams) ||
       mode == u8(Matchmaking::Mode::Twos))
@@ -1049,7 +1069,13 @@ Response FindOpponent(const Core::CPUThreadGuard& guard, u32 payload, std::strin
 
   // Slippi logs the code to direct-codes.json / teams-codes.json when the search starts
   // (EXI_DeviceSlippi.cpp startFindMatch), before anything can fail.
-  if (!code.empty() && !OmcKit::PPOM::CupEntry(options.settings.mode, code) &&
+#ifdef BO_YOUGAME_ONLY
+  // App accounts share one card uid. Never save another account's history there.
+  const bool app_direct = mode == u8(Matchmaking::Mode::Direct) && OmcKit::PPOM::AppOnly(false);
+#else
+  constexpr bool app_direct = false;
+#endif
+  if (!app_direct && !code.empty() && !OmcKit::PPOM::CupEntry(options.settings.mode, code) &&
       (mode == u8(Matchmaking::Mode::Direct) || mode == u8(Matchmaking::Mode::Teams)))
   {
     RecentCodes::Add(mode == u8(Matchmaking::Mode::Teams) ? RecentCodes::Kind::Teams :
@@ -1065,7 +1091,7 @@ Response FindOpponent(const Core::CPUThreadGuard& guard, u32 payload, std::strin
   else
   {
     error = Client::FindMatch(options);
-    if (error)
+    if (error && !answering)
     {
       // Slippi's FIND_OPPONENT always starts over: drop the old search or connection first.
       Client::Cleanup();
@@ -1240,6 +1266,10 @@ Response CodeSuggestion(const Core::CPUThreadGuard& guard, u32 payload, std::str
       return r;
     }
   }
+#endif
+#ifdef BO_YOUGAME_ONLY
+  if (mode == u8(Matchmaking::Mode::Direct) && OmcKit::PPOM::AppOnly(false))
+    return r;
 #endif
   if (scroll == 4 || R8(guard, payload + 3) == 1)
     return r;  // the app-only keypad has no BO account history
@@ -1439,16 +1469,15 @@ Response RoomResponse(const Core::CPUThreadGuard& guard, u32 payload, u16 versio
   }
   if (ok)
     Rooms::Submit(r);
-  // Keep private codes on the room screen only when the shared pool is built in.
+  // A typed room code is not logged: whoever reads it can join.
   *request = fmt::format("ROOM {} {} {}{}{}", ok ? Rooms::OpName(r.op) : "invalid", arg, arg2,
-                         OmcKit::PPOM::BuiltIn || r.code.empty() ? "" : " " + r.code,
-                         ok ? "" : " (refused)");
+                         r.code.empty() ? "" : " (code)", ok ? "" : " (refused)");
   const Rooms::Snapshot snap = Rooms::GetSnapshot();
   Response resp;
   resp.cmd = CMD_ROOM;
   resp.status = ok ? STATUS_OK : STATUS_UNSUPPORTED;
   resp.payload[0] = static_cast<u8>(snap.phase);
-  resp.payload[1] = snap.error ? 1 : 0;
+  resp.payload[1] = snap.error ? 1 : snap.ended ? 2 : 0;
   resp.payload[2] = snap.view ? static_cast<u8>(snap.view->you - 1) : 0xFF;
   PutU32(resp.payload, RS_SERIAL, snap.serial);
   WriteU16Text(resp.payload, RS_TEXT, snap.text, RS_TEXT_LEN);
@@ -1599,7 +1628,11 @@ void Service(const Core::CPUThreadGuard& guard, u32 mailbox, u16 version)
     {
     case CMD_GET_ONLINE_STATUS:
       response = OnlineStatusResponse();
-#ifdef BO_SHARED_POOL
+#ifdef BO_YOUGAME_ONLY
+      if (R8(guard, payload) == 3 && OmcKit::PPOM::AppOnly(false))
+        WriteU16Text(response->payload, OS_CODE, OmcKit::PPOM::app_direct_code.Read(), CODE_LEN);
+#endif
+#if defined(BO_SHARED_POOL) && !defined(BO_YOUGAME_ONLY)
       if (response->payload[0] == 3 && R8(guard, payload) == 1)
         OSD::AddMessage("Update Brawl Online to use this.", 3500);
 #endif
@@ -2050,7 +2083,7 @@ void PutRoom(std::vector<u8>& session, const Rooms::Snapshot& room, const Gprb::
                           (!v.is_public && (v.friends || invite) ? RF_FRIENDS : 0) |
                           (v.teams && v.random_teams ? RF_RANDOM_TEAMS : 0);
   for (size_t k = 0; k < 4; ++k)
-    session[S_ROOM_CODE + k] = k < v.code.size() ? static_cast<u8>(v.code[k]) : 0;
+    session[S_ROOM_CODE + k] = !room.hide_room_code && k < v.code.size() ? static_cast<u8>(v.code[k]) : 0;
   session[S_ROOM_HOST] = static_cast<u8>(v.host - 1);
   session[S_ROOM_STATUS] = static_cast<u8>(v.status);
   session[S_ROOM_MODE] = static_cast<u8>(v.mode);
@@ -2318,26 +2351,26 @@ void PutAspect(std::vector<u8>& local)
                                           (OmcKit::Cup::Running() ? CROSS_PLAY_SET : 0));
   }
 #ifdef BO_SHARED_POOL
-  if (local.size() >= L_CODE_READY + 1)
+  if (local.size() >= L_CUP_CODES + 1)
   {
     const std::string code = OmcKit::Cup::NextCode();
-    local[L_CODE_READY] = !code.empty() && !Client::CupCodeOver(code) ? 1 : 0;
+    local[L_CUP_CODES] = !code.empty() && !Client::CupCodeOver(code) ? 2 : 1;
   }
 #endif
 }
 
 // v11: the launcher's potato mode ([Online] PotatoMode), in the LOCAL writes of the games this
-// PC plays or spectates (from its room, the Spectate tab, Multiview). A replay and a highlight or
-// clip render always draw the whole stage: `on` false writes 0. Never under a whole-machine session
-// (an Other Games room, or the netplay backend): its machines compare all of guest RAM, and what
-// potato mode leaves undrawn differs there. (GameBridge does not run under NetPlay at all; that
-// hand-off boots the game again, LOCAL zeroed.)
-void PutPotato(std::vector<u8>& local, bool on)
+// PC plays (live and a watched room game). A playback (a replay, a highlight or clip render, a
+// Spectate tab game) always draws the whole stage: `playing` false writes 0. Never under a
+// whole-machine session (an Other Games room, or the netplay backend): its machines compare all of
+// guest RAM, and what potato mode leaves undrawn differs there. (GameBridge does not run under
+// NetPlay at all; that hand-off boots the game again, LOCAL zeroed.)
+void PutPotato(std::vector<u8>& local, bool playing)
 {
   if (local.size() >= L_POTATO + 1)
   {
     local[L_POTATO] =
-        on && Config::Get(Config::ONLINE_POTATO_MODE) && !Machine::IsArmed() ? 1 : 0;
+        playing && Config::Get(Config::ONLINE_POTATO_MODE) && !Machine::IsArmed() ? 1 : 0;
   }
 }
 
@@ -2634,7 +2667,6 @@ std::vector<u8> PlaybackSession(const std::vector<u8>& rec, u16 version)
     for (u32 k = 0; k < BRAWL_RULES_SIZE; ++k)
       out[S_SPECIAL + SPX_BRAWL_RULES + k] = rec[S_SPECIAL + SPX_BRAWL_RULES + k] == 1 ? 1 : 0;
     out[S_SPECIAL + SPX_LEDGE_GRAB_LIMIT] = rec[S_SPECIAL + SPX_LEDGE_GRAB_LIMIT];
-    out[S_SPECIAL + SPX_NO_MAX_AURA] = rec[S_SPECIAL + SPX_NO_MAX_AURA] == 1 ? 1 : 0;
     for (int i = 0; i < SESSION_PLAYERS; ++i)
     {
       if (!out[S_PLAYERS + i * SP_SIZE + SP_PRESENT])
@@ -2800,7 +2832,7 @@ void SyncPlayback(const Core::CPUThreadGuard& guard, const Located& loc,
   local[L_DISCONNECTED] = pv.disconnected ? 1 : 0;
   for (u32 i = L_LOCK; i < local.size(); ++i)
     local[i] = R8(guard, loc.local + i);
-  PutPotato(local, pv.live);
+  PutPotato(local, false);
   PutAspect(local);
   PutCodes(local, false);
   local[L_DESYNCED] = pv.desynced ? 1 : 0;
@@ -2880,14 +2912,14 @@ bool SyncRoomWatch(const Core::CPUThreadGuard& guard, const Located& loc,
   return true;
 }
 
-// SKINS (Online/Skins.h): this machine's CSS slots that stand for another (the map, whenever the launcher's file
+// SKINS (Online/Skins.h): this machine's extra CSS slots (the map, whenever the launcher's file
 // changed and no match runs).
 void PutSkinMap(const Core::CPUThreadGuard& guard, const Located& loc)
 {
   if (loc.skins == 0)
     return;
   u32 serial = 0;
-  const auto own = Online::Skins::SlotMap(&serial);
+  const auto own = Online::Skins::OwnSlots(&serial);
   if (serial == s_skins_serial)
     return;
   s_skins_serial = serial;
@@ -2897,7 +2929,6 @@ void PutSkinMap(const Core::CPUThreadGuard& guard, const Located& loc)
     const Online::Skins::Own o = i < n ? own[i] : Online::Skins::Own{};
     W32(guard, u32(o.kind) << 24 | u32(o.slot) << 16 | u32(o.base_slot) << 8 | (o.online ? 1u : 0u),
         loc.skins + SK_MAP + SK_ENTRY * i);
-    W32(guard, u32(o.marker) << 24, loc.skins + SK_MAP + SK_ENTRY * i + 4);
   }
   PowerPC::MMU::HostWrite<u8>(guard, static_cast<u8>(n), loc.skins + SK_COUNT);
   W32(guard, R32(guard, loc.skins + SK_SEQ) + 1, loc.skins + SK_SEQ);
@@ -3107,7 +3138,6 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
   // SESSION's rules: the running session's (its ticket's), else on the room CSS the room's
   // (what the RULES screens show and the next game will play).
   std::optional<MatchRules> rules = in_room ? room.view->rules : std::nullopt;
-  bool no_max_aura = false;  // the running session's (MatchInfo::no_max_aura)
   // A 2v2 party's pair room (Client::TickPairRoom): started beside the party's 2v2 search, over
   // once its session ended by itself (a hold START, the partner gone, a desync), when the search
   // ends with it.
@@ -3148,7 +3178,6 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
     if (ms.match && ms.handoff == "started")
     {
       rules = ms.match->rules;
-      no_max_aura = ms.match->no_max_aura;
       // In-game ports: a 1v1's decider (host) is P1, as in the gameplay session; with more
       // players, and in every room game (ports = slots, the room host deciding from any slot),
       // each sits on its server port (GameplayOnlineBackend). A room's 2-player game once took
@@ -3477,7 +3506,6 @@ void SyncSession(const Core::CPUThreadGuard& guard, const Located& loc)
     const auto brawl = BrawlRulesBytes(rules);
     std::copy(brawl.begin(), brawl.end(), session.begin() + S_SPECIAL + SPX_BRAWL_RULES);
     session[S_SPECIAL + SPX_LEDGE_GRAB_LIMIT] = rules ? rules->ledge_grab_limit : 0;
-    session[S_SPECIAL + SPX_NO_MAX_AURA] = no_max_aura ? 1 : 0;
     if (in_room && !party_session)
       PutRoomSpecial(session, room, lobby);
   }
@@ -3811,7 +3839,7 @@ void Reset()
   Rooms::OnBoot();
 #ifdef USE_UPNP
   // The router's UPnP service, for the searches' port mapping (Matchmaking::StartMatchmaking).
-  if (Config::Get(Config::ONLINE_UPNP))
+  if (Config::Get(Config::ONLINE_UPNP) && !Config::GetMatchmakingHost().empty())
     Common::UPnP::StartDiscovery();
 #endif
   // The matchmaking server's IPv6 address (Online/Ipv6.h), looked up off the searches' path.

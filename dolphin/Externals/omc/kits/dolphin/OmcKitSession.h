@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 
+#include <chrono>
 #include <optional>
 
 #include "OmcKitMenu.h"
@@ -27,6 +28,14 @@ bool Service();
 // True means wait for Find's next Poll to publish the link end before moving on.
 using ShowNotice = void (*)(OmcKitFind::Result kind, const std::string& text);
 bool Dispatch(DriverState driver, ShowNotice show);
+
+// From the first final pick to the other. Longer in a private game of two (Open: a room code or
+// Direct), where the other game may not count down for its slow player. It stays below the 120
+// seconds after which Orca stops waiting for our pick, with room for the menu's own pick at the end.
+constexpr std::chrono::seconds SecondPick(OmcKitMenu::Games games)
+{
+  return std::chrono::seconds(games == OmcKitMenu::Games::Open ? 100 : 60);
+}
 
 inline bool Dropped(const OmcKitMenu::Status& match)
 {

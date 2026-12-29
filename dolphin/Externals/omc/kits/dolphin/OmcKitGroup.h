@@ -62,7 +62,7 @@ struct GroupStatus
 
 namespace detail
 {
-inline bool SharedGroup(const omc_config_v4& c, std::string_view mode, bool room)
+inline bool SharedGroup(const omc_config_v4& c, std::string_view mode, bool room, bool signed_teams = false)
 {
   const auto& r = c.roster;
   if (!c.mode || c.mode != mode || r.n_ports != 4 || r.n_peers != 4 || c.local_peer >= 4 ||
@@ -76,7 +76,16 @@ inline bool SharedGroup(const omc_config_v4& c, std::string_view mode, bool room
     if (mode == "ffa")
       return std::all_of(r.ports, r.ports + 4,
                          [](const auto& p) { return p.team_id == OMC_TEAM_NONE; });
-    return mode == "2v2";
+    if (mode != "2v2")
+      return false;
+    if (!signed_teams)
+      return true;
+    // The private 2v2 lobby is four computers, in port order. Reject a
+    // malformed grant before handing a link to the driver.
+    for (unsigned i = 0; i < 4; ++i)
+      if (r.ports[i].port != i || r.ports[i].peer_id != i || r.ports[i].team_id != i / 2)
+        return false;
+    return true;
   }
   // The random pool has one seat per computer and no shared replay.
   return mode == "2v2" && !r.policy.share_replay &&

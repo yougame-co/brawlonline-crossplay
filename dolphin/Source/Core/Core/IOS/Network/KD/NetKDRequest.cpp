@@ -37,6 +37,12 @@ namespace IOS::HLE
 {
 namespace
 {
+#if defined(BO_TEST_NO_WIICONNECT24) && BO_TEST_NO_WIICONNECT24
+constexpr bool TEST_OFFLINE_WC24 = true;
+#else
+constexpr bool TEST_OFFLINE_WC24 = false;
+#endif
+
 enum class HardwareModel : u8
 {
   RVT = 0,
@@ -172,7 +178,8 @@ NetKDRequestDevice::NetKDRequestDevice(EmulationKernel& ios, const std::string& 
   m_handle_mail = !ios.GetIOSC().IsUsingDefaultId() && !m_send_list.IsDisabled();
   m_scheduler_work_queue.Reset("WiiConnect24 Scheduler Worker");
 
-  m_scheduler_timer_thread = std::thread([this] { SchedulerTimer(); });
+  if (!TEST_OFFLINE_WC24)
+    m_scheduler_timer_thread = std::thread([this] { SchedulerTimer(); });
 }
 
 NetKDRequestDevice::~NetKDRequestDevice()
@@ -183,13 +190,12 @@ NetKDRequestDevice::~NetKDRequestDevice()
 
   {
     std::lock_guard lg(m_scheduler_lock);
-    if (!m_scheduler_timer_thread.joinable())
-      return;
-
-    m_shutdown_event.Set();
+    if (m_scheduler_timer_thread.joinable())
+      m_shutdown_event.Set();
   }
 
-  m_scheduler_timer_thread.join();
+  if (m_scheduler_timer_thread.joinable())
+    m_scheduler_timer_thread.join();
   m_scheduler_work_queue.Shutdown();
   m_work_queue.Shutdown();
 }
@@ -1044,12 +1050,15 @@ std::optional<IPCReply> NetKDRequestDevice::IOCtl(const IOCtlRequest& request)
   // These do their network work on a worker thread, against the host's network, and answer when
   // the host does: when the emulation must be deterministic (a movie, a whole-machine session)
   // they fail at once with a network error, the same on every machine.
-  if (Core::WantsDeterminism() && (request.request == IOCTL_NWC24_REQUEST_REGISTER_USER_ID ||
-                                   request.request == IOCTL_NWC24_CHECK_MAIL_NOW ||
-                                   request.request == IOCTL_NWC24_DOWNLOAD_NOW_EX ||
-                                   request.request == IOCTL_NWC24_SEND_MAIL_NOW))
+  if ((TEST_OFFLINE_WC24 || Core::WantsDeterminism()) &&
+      (request.request == IOCTL_NWC24_REQUEST_REGISTER_USER_ID ||
+       request.request == IOCTL_NWC24_CHECK_MAIL_NOW ||
+       request.request == IOCTL_NWC24_DOWNLOAD_NOW_EX ||
+       request.request == IOCTL_NWC24_SEND_MAIL_NOW))
   {
-    WriteReturnValue(memory, NWC24::WC24_ERR_NETWORK, request.buffer_out);
+    if (!TEST_OFFLINE_WC24 || (request.buffer_out != 0 && request.buffer_out % 4 == 0 &&
+                              request.buffer_out_size >= 4))
+      WriteReturnValue(memory, NWC24::WC24_ERR_NETWORK, request.buffer_out);
     return IPCReply(IPC_SUCCESS);
   }
 

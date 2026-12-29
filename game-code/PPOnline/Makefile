@@ -204,6 +204,8 @@ training_room.o: CXXFLAGS += -Oz
 # And the stage switch (6.5 KB less): its cursor frame's wrong place at -Oz (2026-10-29) was a
 # division by -7 that Dolphin's JIT gets wrong (stage_switch.cpp tileOffset, reltool.py check).
 rpc.o far_mem.o stage_switch.o: CXXFLAGS += -Oz
+# The top page's ONLINE button (2026-12-29): for the plugin's budget (build.sh). Plain reads and writes, no assembly.
+online_button.o: CXXFLAGS += -Oz
 # The game's functions' stubs: assembly only, kept out of LTO.
 dol_calls.o: CXXFLAGS += -fno-lto
 

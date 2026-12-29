@@ -1,6 +1,8 @@
 // Copyright 2026 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "BoYouGameCard.h"
+#ifndef BO_YOUGAME_CARD
 // TCP server and command dispatch for the automation harness. See docs/harness-protocol.md.
 
 #ifdef _WIN32
@@ -3026,3 +3028,4 @@ void StopServer()
   s_listen_socket = INVALID_SOCK;
 }
 }  // namespace Harness::Internal
+#endif

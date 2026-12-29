@@ -864,8 +864,11 @@ bool OnServerMessage(const std::string& text)
       probed = !m->host.empty();
   }
   Machine::SetRoom(view->you - 1, members);
-  Machine::ProbeEndpoint(ServerAddress::TextFor(Config::GetMatchmakingHost()),
-                         static_cast<u16>(Config::GetMatchmakingPort()), view->token, probed);
+  if (const std::string server = Config::GetMatchmakingHost(); !server.empty())
+  {
+    Machine::ProbeEndpoint(ServerAddress::TextFor(server),
+                           static_cast<u16>(Config::GetMatchmakingPort()), view->token, probed);
+  }
   return true;
 }
 

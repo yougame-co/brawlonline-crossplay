@@ -1,27 +1,24 @@
-# One listing and site for the standalone client and the Qt package. Older
-# build trees can have the generic kit's empty listing cached.
-if(NOT YOUGAME_GAME_SLUG)
-  set(YOUGAME_GAME_SLUG "project-rollback" CACHE STRING "YouGame listing for Brawl Online" FORCE)
-elseif(NOT YOUGAME_GAME_SLUG MATCHES "^[a-z0-9-]+$")
-  message(FATAL_ERROR "Invalid YouGame listing slug")
+# TEST CARD ONLY, never part of the package: no Brawl Online server, account or launcher. Everything online goes
+# through YouGame. The card selects its site below, independently of the cache.
+option(BO_YOUGAME_ONLY "Play through YouGame only, with no Brawl Online server" ON)
+if(BO_YOUGAME_ONLY)
+  set(USE_YOUGAME ON)
+  set(YOUGAME_SEARCH ON)
+  set(YOUGAME_DIRECT ON)
+  if(NOT YOUGAME_SOURCE_DIR)
+    set(YOUGAME_SOURCE_DIR "${CMAKE_SOURCE_DIR}/Externals")
+  endif()
 endif()
-option(YOUGAME_STAGING "Connect standalone launches to YouGame staging" OFF)
-
-# stamp-version.sh stamps this header.
-set(bo_user_h "${CMAKE_SOURCE_DIR}/../core/include/BrawlOnline/Online/User.h")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${bo_user_h}")
-file(STRINGS "${bo_user_h}" bo_version_line REGEX "^constexpr char APP_VERSION\\[\\] = \"[0-9]")
-string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" bo_version "${bo_version_line}")
-if(NOT bo_version)
-  message(FATAL_ERROR "Missing Brawl Online APP_VERSION in User.h")
+include(YouGame.cmake)  # cross-play, off by default
+set(BO_YOUGAME_CARD ${BO_YOUGAME_ONLY})
+if(BO_YOUGAME_ONLY)
+  set(YOUGAME_STAGING ON)
+  set(OMC_KIT_ROOM_READY ON)  # START by each player in a 2v2 room, where the site asks for it
+  # The YouGame card needs the matching store-free DLL, built below DolphinQt.
+  if(NOT YOUGAME_DIR STREQUAL "${CMAKE_SOURCE_DIR}/Externals")
+    message(FATAL_ERROR "Build the YouGame card with the bundled YouGame sources")
+  endif()
 endif()
-# What the other player's game is told. User.h holds 0.1.0 until a release is stamped.
-set(bo_build_version "${bo_version}")
-if(bo_version STREQUAL "0.1.0")
-  string(APPEND bo_build_version "-unstamped")
-  message(STATUS "Brawl Online has no version stamp: this build calls itself ${bo_build_version}")
-endif()
-set(OMC_KIT_LINUX_APPDIR ON)
 
 add_subdirectory(AudioCommon)
 add_subdirectory(Common)
@@ -42,6 +39,20 @@ endif()
 
 if(ENABLE_QT)
   add_subdirectory(DolphinQt)
+endif()
+
+# MSVC loads the shared PCH before these includes. No per-file /D or engine-wide flags.
+set(card_dir "${CMAKE_CURRENT_BINARY_DIR}/bo_card")
+file(CONFIGURE OUTPUT "${card_dir}/BoYouGameCard.h" CONTENT "#cmakedefine BO_YOUGAME_CARD\n")
+set_property(SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/Core/Harness/Harness.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Core/Harness/HarnessServer.cpp"
+  "${YOUGAME_DIR}/omc/kits/dolphin/OmcKitFind.cpp"
+  TARGET_DIRECTORY core APPEND PROPERTY INCLUDE_DIRECTORIES "${card_dir}")
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/UICommon/CommandLineParse.cpp"
+  TARGET_DIRECTORY uicommon APPEND PROPERTY INCLUDE_DIRECTORIES "${card_dir}")
+if(BO_YOUGAME_CARD AND TARGET yougame_online)
+  target_compile_definitions(yougame_online PRIVATE BO_YOUGAME_CARD)
 endif()
 
 if (APPLE OR WIN32)

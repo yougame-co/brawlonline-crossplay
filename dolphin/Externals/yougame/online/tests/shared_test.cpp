@@ -111,7 +111,7 @@ int main() {
   site.replies["/files"] = {410,""};
   site.replies["/moved"] = {200,R"({"replays":[],"next":null})"};
   assert(call("replayList",Object().str("scope","shared")) && site.reads == 2);
-  // A real OMR0 layout (docs/OMR.md): magic, then HEAD and ENDS chunks, no padding.
+  // A real OMR0 layout: magic, then HEAD and ENDS chunks, no padding.
   const auto file = std::string("OMR0") + "HEAD" + binary("contract=omc-0\nprofile=toy\nmode=duel\nfingerprint="+fingerprint+"\nbuild=shared\n") +
     "ENDS" + binary(std::string(8,'\0'));
   std::string other;

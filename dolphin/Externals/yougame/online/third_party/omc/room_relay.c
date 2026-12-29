@@ -367,7 +367,7 @@ void omc_rr_peer(omc_room_relay* r, const char* peer) {
   }
   strcpy(r->peer, peer);
   /* Before the host's LINK: the room keeps one socket's frames in order, so the other copy knows this before it
-   * hears whether this side's link works. Orca 0.3.36m's SendToPeer(RELAY, "1"). */
+   * hears whether this side's link works. the original relay’s SendToPeer(RELAY, "1"). */
   if (r->room_relay && r->up) send_text(r, "{\"t\":\"msg\",\"d\":{\"k\":\"relay\",\"v\":\"1\"}}");
 }
 
@@ -388,7 +388,7 @@ static void carrier(omc_room_relay* r, const char* c, const char* why) {
 }
 
 int omc_rr_start(omc_room_relay* r, int mine, int theirs, const char* link_close, omc_link* out) {
-  /* The carrier's why is the link's close code alone, as Orca's in-tree relay says it (f877e0105c). */
+  /* The carrier's why is the link's close code alone, as the original client’s in-tree relay says it. */
   const int closed_silent = link_close && !strcmp(link_close, "peer_silent");
   const int silent = theirs == OMC_RR_SILENT || closed_silent;
   const char* why;

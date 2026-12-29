@@ -98,11 +98,11 @@ struct SharedRooms
 
 namespace OmcKit::PPOM
 {
-// Reserve the hashless Direct keypad path even in a build without the kit.
-// An incomplete or invalid cup code must not enter the BO search or history.
+// With the kit, Direct text without a '#' is a tournament code. An incomplete or
+// invalid one must not enter the BO search or history. Without it nothing changes.
 inline bool CupEntry(Online::Matchmaking::Mode mode, const std::string& code)
 {
-  return mode == Online::Matchmaking::Mode::Direct && !code.empty() &&
+  return BuiltIn && mode == Online::Matchmaking::Mode::Direct && !code.empty() &&
          code.find('#') == std::string::npos && code.find("\xef\xbc\x83") == std::string::npos;
 }
 }  // namespace OmcKit::PPOM

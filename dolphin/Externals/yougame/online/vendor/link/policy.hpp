@@ -1,4 +1,4 @@
-// What the helper lets libjuice see and say (docs/NATIVE_NET_DIRECT.md, "Candidate policy"):
+// What the helper lets libjuice see and say:
 // candidates in both directions, ICE descriptions, and the ticket's ICE servers.
 //
 // LAN is per link, attested by rooms through the app. Private sends require an exact remote

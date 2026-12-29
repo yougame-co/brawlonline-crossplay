@@ -1,11 +1,12 @@
 // The game's online connections and its direct links, as the YouGame app gives them to a game it
-// started: the app's desktop/src/net-broker.ts and desktop/src/direct-links.ts, in C++. The wire
-// format is theirs exactly, so a game on this library plays against one the app started.
+// started, in C++. The wire
+// format is the app's exactly, so a game on this library plays against one the app started.
 #pragma once
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "json_write.hpp"
 #include "loop.hpp"
@@ -41,8 +42,13 @@ public:
   std::string hello() const;
   // An mpTicket answer on its way to the game. Its ticket may open connections from now on.
   void remember(const json::Value& answer, bool local = false);
-  // Forget admission and leave this account's searches and lobbies only.
-  void depart(int64_t playing, bool local = true);
+  // A set's room and the ticket that returns to it.
+  struct Seat { std::string ticket, room; };
+  // Forget admission and leave this account's searches and lobbies only. `keep`: sets still being played or
+  // reported. From now on their tickets open that one room and nothing else.
+  void depart(int64_t playing, bool local = true, const std::vector<Seat>& keep = {});
+  // Drop every kept ticket whose set isn't in this list any more.
+  void settle(const std::vector<Seat>& waiting);
   // A guest answer's socket (POST /api/omc/queue). The first hop, /match or the requested private room, opens
   // exactly that text, never rebuilt, with the upgrade headers `sign` makes for it (serverTime: the rooms server's clock
   // after its 401 "clock", once; else none). Returns the ticket; empty on a mismatch.

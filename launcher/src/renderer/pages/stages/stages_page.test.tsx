@@ -22,7 +22,7 @@ const setUp = (listing?: ListingItem[]) => {
     music: { art: async () => ({ folder: "music/stages/pplus", names: [] }) },
     skins: {
       listingDownloads: async () => ({}),
-      aboutMod: async () => ({ authorPage: null, description: "", credits: [] }),
+      aboutMod: async () => ({ authorPage: null, description: "" }),
       onListingProgress: () => () => undefined,
     },
     shell: { openExternal: vi.fn() },

@@ -9,13 +9,12 @@ import { useState } from "react";
 
 import { hasFighter, isAtLimit, isOn, PPLUS, turnOn } from "./builds";
 import { WithCopyLink } from "./copy_link";
-import type { PlaceSide } from "./costume_picker";
 import { Author, ModName } from "./credit";
 import { DetailFrame } from "./detail_frame";
 import { FighterIcon, fighterName } from "./fighter";
 import { ClientSideMark, NextStartMark, OfflineMark, UnusableMark } from "./marks";
 import type { PictureEdit } from "./picture_menu";
-import { PlaceFaces } from "./place_faces";
+import { PlaceButton } from "./place_button";
 import { Portrait } from "./portrait";
 import { ReplacedCostume } from "./replaced_costume";
 import { SkinPictureRow } from "./skin_pictures";
@@ -46,8 +45,8 @@ type Props = {
   onBack: () => void;
   onToggle: (build: string, on: boolean) => Promise<void>;
   onReplace: (build: string, no: number) => void;
-  /** Asks where it goes in Project+, and what the others see. */
-  onPlace: (side: PlaceSide) => void;
+  /** Asks where it goes in Project+. */
+  onPlace: () => void;
   onRemove: () => void;
 };
 
@@ -74,6 +73,13 @@ export const SkinDetails = ({
   const ok = skinUsable(skin);
   const { mod, variant } = splitName(skin.name);
   const missing = missingArt(skin).filter((kind) => !edit.making.includes(kind));
+  // (The game makes them: the live preview would keep it.)
+  const make: PictureEdit["onMake"] =
+    edit.onMake &&
+    ((kinds) => {
+      setPreviewing(false);
+      edit.onMake?.(kinds);
+    });
   const stills: Still[] = thumb ? [{ key: skin.sha256, small: thumb, full: thumb }] : [];
   return (
     <DetailFrame
@@ -107,16 +113,16 @@ export const SkinDetails = ({
           <ModName name={mod} page={pageOf(skin)} />
         </WithCopyLink>
         {variant && <div className={styles.variant}>{variant}</div>}
-        {skin.author && <Author name={skin.author} page={about?.authorPage} credits={about?.credits} />}
+        {skin.author && <Author name={skin.author} page={about?.authorPage} />}
       </div>
       <div className={styles.portraits}>
-        <SkinPictureRow pictures={pictures} large={true} edit={edit} />
+        <SkinPictureRow pictures={pictures} large={true} edit={{ ...edit, onMake: make }} />
         {missing.length > 0 ? (
           <Button
             size="small"
             className={styles.generate}
             startIcon={<AutoFixHighIcon />}
-            onClick={() => edit.onMake?.(missing)}
+            onClick={() => make?.(missing)}
             data-testid="skin-generate"
           >
             {Messages.generateMissing()}
@@ -144,9 +150,7 @@ export const SkinDetails = ({
                 <div key={id} className={styles.game} data-testid={`skin-game-${id}`}>
                   <span className={styles.gameName}>{name}</span>
                   {isChanged(id) && <NextStartMark name={skin.name} />}
-                  {id === PPLUS.id && isOn(skin, id) && (
-                    <PlaceFaces skin={skin} thumb={thumb} pictures={pictures} onClick={onPlace} />
-                  )}
+                  {id === PPLUS.id && isOn(skin, id) && <PlaceButton skin={skin} onClick={onPlace} />}
                   {id !== PPLUS.id && no !== undefined && (
                     <ReplacedCostume skin={skin} skins={skins} build={id} no={no} onPick={(n) => onReplace(id, n)} />
                   )}

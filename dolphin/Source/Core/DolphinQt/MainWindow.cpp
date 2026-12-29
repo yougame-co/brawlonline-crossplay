@@ -96,6 +96,7 @@
 #include "Core/Rollback/ReplayPlayback.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#ifdef BO_SHARED_POOL
 #include <QMenu>
 #include "OmcKit.h"
 #include "OmcKitFind.h"
@@ -103,6 +104,7 @@
 #include "profiles/BrawlOnlineNotices.h"
 #include "profiles/BrawlOnlineSearch.h"
 #include "OmcKitQt.h"
+#endif
 #include "Core/WiiUtils.h"
 
 #include "DiscIO/DirectoryBlob.h"
@@ -746,19 +748,28 @@ void MainWindow::CreateComponents()
 void MainWindow::ConnectMenuBar()
 {
   setMenuBar(m_menu_bar);
-  const bool enabled = Settings::GetQSettings().value(QStringLiteral("online/sharedPool"), true).toBool();
+#ifdef BO_SHARED_POOL
+  // Typed codes and created rooms may always ask YouGame, searches among strangers only when this is on.
+  // YOUGAME_SEARCH comes from CMake, sharedPool in Qt.ini sets it on one computer.
+#ifdef BO_YOUGAME_ONLY
+  const bool searches = true;  // there is nothing else to play through
+#else
+  const bool searches =
+      Settings::GetQSettings().value(QStringLiteral("online/sharedPool"), bool(YOUGAME_SEARCH)).toBool();
+#endif
   auto* race = OmcKitQt::InstallGameWindow(this);
-  connect(race, &QTimer::timeout, this, [enabled] {
-    Online::Client::AllowShared(enabled && OmcKit::Attached());
+  connect(race, &QTimer::timeout, this, [searches] {
+    Online::Client::AllowShared(OmcKit::Attached(), searches && OmcKit::Attached());
     if (OmcKit::GameSession::Service()) return;
-    const auto waiting = [enabled] {
-      return enabled && OmcKit::Attached() ? Online::Client::SharedSearch() : OmcKit::PPOM::SharedTarget{};
+    const auto waiting = [] {
+      return OmcKit::Attached() ? Online::Client::SharedSearch() : OmcKit::PPOM::SharedTarget{};
     };
     const auto target = waiting();
     if (target.generation && OmcKit::GameSession::Dispatch(OmcKit::State(), OmcKit::PPOM::ShowNotice)) return;
     OmcKitPool::Search(target.generation, [waiting](u64 g) { return waiting().generation == g; },
         [](u64 g) { return Online::Client::SharedSearch(g).generation == g; }, target.target_json.c_str());
   });
+#endif
   // File
   connect(m_menu_bar, &MenuBar::Open, this, &MainWindow::Open);
   connect(m_menu_bar, &MenuBar::Exit, this, &MainWindow::close);
@@ -1468,6 +1479,16 @@ void MainWindow::OnStopComplete()
   }
 }
 
+// The question before leaving a tournament match, or null. A stop from the YouGame app asks nothing: the app did.
+static const char* CupLeaveQuestion()
+{
+#ifdef BO_SHARED_POOL
+  return OmcKitFind::QuitRequested() ? nullptr : Online::Client::CupLeaveQuestion();
+#else
+  return nullptr;
+#endif
+}
+
 bool MainWindow::RequestStop(bool ask)
 {
   if (Core::IsUninitialized(m_system))
@@ -1494,10 +1515,8 @@ bool MainWindow::RequestStop(bool ask)
   // game asks. Not in the playback Dolphin, where closing a replay's window ends the replay.
   bool confirm_on_stop =
       ask && Config::Get(Config::MAIN_CONFIRM_ON_STOP) && !Gprb::Replay::Playback::Following();
-  // Leaving a tournament match always asks. A stop from the YouGame app does not: the app asked.
-  const char* const cup = ask && !m_stop_requested && !OmcKitFind::QuitRequested() ?
-                              Online::Client::CupLeaveQuestion() :
-                              nullptr;
+  // Leaving a tournament match always asks.
+  const char* const cup = ask && !m_stop_requested ? CupLeaveQuestion() : nullptr;
   confirm_on_stop = confirm_on_stop || cup;
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
   confirm_on_stop = confirm_on_stop || AchievementManager::GetInstance().CheckForModifications();
@@ -1651,10 +1670,10 @@ void MainWindow::OnRenderWidgetClosed()
 
 void MainWindow::Reset()
 {
-  // Brawl Online: only this machine's game would start over, and the match would be lost.
-  if (Gprb::InOnlineSession())
+  // Only this machine's game would start over, and the match would be lost.
+  if (Gprb::InCrossPlay())
   {
-    OSD::AddMessage("Resetting is disabled in an online session");
+    OSD::AddMessage("Resetting is disabled in a cross-play match");
     return;
   }
 
@@ -1786,7 +1805,7 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
   if (!Core::IsUninitialized(m_system))
   {
     // (Another game was opened: that asks only if it would end a tournament match.)
-    if (!RequestStop(Online::Client::CupLeaveQuestion() != nullptr))
+    if (!RequestStop(CupLeaveQuestion() != nullptr))
       return;
 
     // As long as the shutdown isn't complete, we can't boot, so let's boot later

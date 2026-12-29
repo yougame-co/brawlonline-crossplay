@@ -5,6 +5,7 @@
 #include "profiles/BrawlOnlinePair.h"
 #include "profiles/BrawlOnlineCodes.h"
 #include "profiles/BrawlOnlineApp.h"
+#include "profiles/BrawlOnlineCardRanked.h"
 #include "OmcProfile.h"
 #include "OmcKitEvents.h"
 #include "OmcKitCup.h"
@@ -22,6 +23,7 @@
 #include "omc/record.h"
 #include "omc/udp.h"
 #include "match_camera.h"
+#include "pick_clock.h"
 #include "yougame_online.h"
 #include <algorithm>
 #include <bit>
@@ -49,6 +51,9 @@ extern "C" int observe_skip(omc_session*, uint32_t frame, omc_skip_action action
   submissions.emplace_back(frame, action);
   return 0;
 }
+
+static uint32_t second_pick;
+extern "C" void observe_second_pick(omc_session*, uint32_t us) { second_pick = us; }
 
 static omc_drv_host callbacks;
 static omc_drv_config driver_config;
@@ -105,10 +110,9 @@ extern "C" void observe_leave(omc_drv* driver)
   callbacks.note(callbacks.ctx, "over", "left:quit");
 }
 
-const yg_match_api* yg_online_match()
+static yg_match_api& TestMatchApi()
 {
-  ++mock_native_calls;
-  static const yg_match_api api{
+  static yg_match_api api{
       [](yg_match_event* event, omc_link* link) -> int {
         if (legacy_group)
         {
@@ -143,7 +147,13 @@ const yg_match_api* yg_online_match()
       },
       [](const char*, const unsigned char*, unsigned char) { return 1; },
       [](void*, void*, unsigned char*) { return 0; }};
-  return &api;
+  return api;
+}
+
+const yg_match_api* yg_online_match()
+{
+  ++mock_native_calls;
+  return &TestMatchApi();
 }
 
 static bool ranked, committed;
@@ -1314,13 +1324,14 @@ static void WatchMenuTest(const char* file)
 static std::vector<int> reported;
 static std::vector<std::string> set_log;
 static int aborts;
+static bool refuse_report;
 static void ArmSet()
 {
   OmcKit::detail::ArmSet({"room-set",
       [](const char* id, const int* slots, size_t count) {
         CHECK(!std::strcmp(id, "room-set") && reported.empty());
         reported.assign(slots, slots + count);
-        return 1;
+        return refuse_report ? 0 : 1;
       },
       [](const char*) { return ++aborts; },
       [](const std::string& line) { set_log.push_back(line); }});
@@ -1494,6 +1505,30 @@ static void RankedTest(std::string_view which)
   using namespace OmcKit::PPOM;
   ranked = true;
   const auto valid = +[](uint8_t f) { return f < 10; };
+  {
+    // Orca writes these. Ours must take each one and write the same bytes for the same step.
+    static constexpr const char* packets[][2] = {
+#include "orca/steps.inc"
+    };
+    std::array<Step, 2> sides;
+    std::string_view game;
+    size_t locked = 0, struck = 0, settled = 0;
+    for (const auto& [name, hex] : packets)
+    {
+      if (game != name)
+        sides = {};
+      game = name;
+      std::vector<uint8_t> bytes;
+      for (std::string_view h = hex; !h.empty(); h.remove_prefix(2))
+        bytes.push_back(uint8_t(std::stoi(std::string(h.substr(0, 2)), nullptr, 16)));
+      auto& side = sides[bytes[4]];
+      CHECK(side.Accept(bytes, bytes[3], bytes[4], valid) && side.Bytes() == bytes);
+      locked += side.fighter != 0xff;
+      struck += !side.actions.empty();
+      settled += side.stage != 0xff;
+    }
+    CHECK(std::size(packets) == 58 && locked && struck && settled);
+  }
   Step peer;
   const std::vector<uint8_t> good{0x42, 0x53, 1, 1, 1, 5, 0, 7, 0, 181, 1, 0xff, 2, 4, 9};
   CHECK(peer.Accept(good, 1, 1, valid) && peer.Bytes() == good);
@@ -1517,6 +1552,7 @@ static void RankedTest(std::string_view which)
   detail::EndSet("left:quit");
   CHECK(aborts == 1 && set_log.back() == "shared set: abort accepted by library");
   aborts = 0;
+  refuse_report = which == "--refused";
   ArmSet();
   CHECK(GameSession::Claim(OmcKitMenu::Games::BestOfThree));
   void* ctx = callbacks.ctx;
@@ -1528,7 +1564,8 @@ static void RankedTest(std::string_view which)
   if (which == "--missing")
   {
     steps.since -= std::chrono::seconds(16);
-    CHECK(!pick() && leaves == 1 && aborts == 1 && reported.empty());
+    CHECK(!pick() && leaves == 1 && !aborts && reported.empty());
+    CHECK(set_log.back() == "shared set: link ended without a report");
     return;
   }
   const std::vector<int> winners = which == "--desync" ? std::vector<int>{-1,-1,-1} :
@@ -1630,6 +1667,15 @@ static void RankedTest(std::string_view which)
   }
   callbacks.note(ctx, "over", "Match over");
   CHECK(!GameSession::Active());
+  if (refuse_report)
+  {
+    CHECK(set_log.back() == "shared set: report refused by library" && !detail::awaiting_verdict);
+    CHECK(detail::report_refused && reported == std::vector<int>({0,1,0}));
+    CHECK(Lobby().session_wins[0] == 1 && Lobby().session_wins[1] == 1 && Lobby().last_winner == 0xff);
+    detail::EndSet("You left the match");
+    CHECK(!aborts && !detail::receipt.report);
+    return;
+  }
   if (which != "--desync")
   {
     CHECK(set_log.back() == "shared set: report accepted by library" && detail::awaiting_verdict);
@@ -1644,6 +1690,9 @@ static void RankedTest(std::string_view which)
     CHECK(!aborts && reported == std::vector<int>({0,1,0}));
 }
 
+#ifdef BO_YOUGAME_CARD
+#include "profiles/BrawlOnlineDirect.h"
+#endif
 int main(int argc, char** argv)
 {
   const auto idle = [] {
@@ -1701,6 +1750,341 @@ int main(int argc, char** argv)
     OmcKit::Detach();
     return 0;
   }
+  if (argc == 2 && std::string_view(argv[1]).starts_with("--app-ranked"))
+  {
+    using namespace OmcKit::PPOM;
+    const std::string_view which = argv[1];
+    mock_transport = YG_TRANSPORT_STDIO;
+    OmcKitFind::Poll();
+    CHECK(mock_ready && CardMenuState() == 4 && !CardRankedTarget(7).generation);
+    const auto search = [](uint64_t generation, const std::string& target) {
+      queue_request.clear();
+      const auto offer = ranked_offer.load();
+      OmcKitPool::Search(generation, [offer](uint64_t) { return offer == ranked_offer.load(); },
+                         [](uint64_t) { return false; }, target.c_str());
+    };
+    const char* offered = R"({"account":"test","omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})";
+    app_hello = offered;
+    auto& api = TestMatchApi();
+    const auto v5 = api;
+    api.set_report = nullptr;
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 4);
+    api = v5;
+    api.set_abort = nullptr;
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 4);
+    api = v5;
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 5 && !CardRankedTarget(0).generation);
+    const auto target = CardRankedTarget(8);
+    CHECK(target.generation == 8 && target.mode == Mode::Ranked && target.seats == 2 && target.code.empty());
+    search(8, target.target_json);
+    CHECK(find_method == "queue" && queue_request.find(R"("guest":false)") != std::string::npos);
+    CHECK(queue_request.find(R"("mode":"bo3")") != std::string::npos &&
+          queue_request.find(R"("pool":"omc-0:pplus-bo3")") != std::string::npos);
+    CHECK(queue_request.find(R"("seats":1)") != std::string::npos);
+    for (const auto* field : {"own_mm", "account", "channel", "engine_release", "joint_pool", "ranked"})
+      CHECK(queue_request.find(field) == std::string::npos);
+    OmcKitFind::Cancel();
+    uint64_t generation = 8;
+    CHECK(mock_push);
+    for (const auto* event : {"signedOut", "accountChanged", "signInExpired"})
+    {
+      mock_ready(nullptr);
+      search(++generation, target.target_json);
+      CHECK(!queue_request.empty() && OmcKitFind::Searching());
+      mock_push(nullptr, event, "{}");
+      OmcKitFind::Poll();
+      CHECK(CardMenuState() == 4 && !OmcKitFind::Searching());
+      search(++generation, target.target_json);
+      CHECK(queue_request.empty());  // the cached launch hello is still present
+    }
+    app_hello = R"({"signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})";
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 5);
+    search(++generation, target.target_json);
+    CHECK(!queue_request.empty());
+    mock_ready(nullptr);  // a new connection, even if the new player can also play
+    OmcKitFind::Poll();
+    CHECK(CardMenuState() == 5 && !OmcKitFind::Searching());
+    for (const char* denied : {
+      R"({"siteUrl":"https://yougame.co","signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})",
+      R"({"account":"guest","omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})",
+      R"({"signedIn":"true","account":"test","omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})",
+      R"({"app":false,"signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})",
+      R"({"playerPending":"true","signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})",
+      R"({"signedIn":true,"netBroker":{"mode":"yougame"},"omcMenuModes":["bo3"]})",
+      R"({"signedIn":false,"account":"test","omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["bo3"]})",
+      R"({"playerPending":true,"signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["bo3"]})",
+      R"({"signedIn":true,"omcNativeRanked":true,"netBroker":{"mode":"yougame"},"omcMenuModes":["bo3"]})",
+      R"({"signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":{"0":"bo3"}})",
+      R"({"signedIn":true,"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo30"]})",
+      R"({"signedIn":true,"omcNativeRanked":1,"omcMenuModes":["bo3"]})",
+      R"({"omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["bo3"]})"})
+    {
+      app_hello = denied;
+      mock_ready(nullptr);
+      CHECK(CardMenuState() == 4 && !CardRankedTarget(9).generation);
+      search(++generation, target.target_json);
+      CHECK(queue_request.empty());
+    }
+    app_hello = offered;  // incomplete refresh after a production hello
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 4);
+    app_hello = R"({"siteUrl":"https://staging.yougame.co","account":"test","omcNativeRanked":1,"netBroker":{"mode":"yougame"},"omcMenuModes":["unranked","bo3"]})";
+    mock_transport = YG_TRANSPORT_LOCAL;
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 4);
+    mock_transport = YG_TRANSPORT_STDIO;
+    mock_ready(nullptr);
+    CHECK(CardMenuState() == 5);
+    for (const auto* invalid : {
+        R"({"mode":"bo3","pool":"omc-0:pplus"})",
+        R"({"mode":"bo3","pool":"omc-0:pplus-bo3","seats":2})",
+        R"({"mode":"bo3","pool":"omc-0:pplus-bo3","channel":"other"})",
+        R"({"mode":"bo3","pool":"omc-0:pplus-bo3","joint_pool":true})",
+        R"({"mode":"bo3","pool":"omc-0:pplus-bo3","omc_engine_release":"other"})",
+        R"({"mode":"bo3","pool":"omc-0:pplus-bo3","ranked":true})"})
+    {
+      search(++generation, invalid);
+      CHECK(queue_request.empty());
+    }
+    app_hello = nullptr;
+    OmcKitFind::Poll();
+    CHECK(CardMenuState() == 4);
+    app_hello = offered;
+    mock_ready(nullptr);
+
+    // A refused driver handoff already released the link. It cannot send a void.
+    status_json = R"({"set":{"id":"0123456789abcdef0123456789abcdef","bestOf":3,"winsRequired":2,"expires":1800001800000}})";
+    api.set_abort = [](const char*) { return ++aborts; };
+    search(++generation, target.target_json);
+    CHECK(queue_request.find(R"("staging":true)") != std::string::npos);
+    legacy_group = true;  // empty link, no ticket
+    OmcKitFind::Poll();
+    legacy_group = false;
+    CHECK(legacy_releases == 1 && !aborts && !mock_reports && !OmcKit::detail::receipt.report);
+
+    // Exercise the real set-status bridge and link release with a synthetic ticket.
+    static bool released = false;
+    static const auto ready = v5.next;
+    api.next = [](yg_match_event* event, omc_link* link) {
+      const int result = ready(event, link);
+      link->done = [](void*) {
+        CHECK(mock_reports == 1 && mock_report == std::vector<int>({1, 0, 1}) && !aborts);
+        released = true;
+      };
+      return result;
+    };
+    const bool refused = which == "--app-ranked-refused";
+    if (refused)
+      api.set_report = [](const char*, const int* games, size_t n) {
+        ++mock_reports;
+        mock_report.assign(games, games + n);
+        return 0;
+      };
+    search(++generation, target.target_json);
+    room = true;
+    ticket_mode = "bo3";
+    OmcKitFind::Poll();
+    CHECK(OmcKit::detail::SetWin(1, false) && OmcKit::detail::SetWin(0, false) && !mock_reports);
+    CHECK(OmcKit::detail::SetWin(1, true) == !refused && mock_reports == 1 && !released);
+    OmcKit::Detach();
+    CHECK(released && OmcKit::detail::awaiting_verdict == !refused);
+    OSD::last.clear();
+    const auto verdict = [](const char* json, bool waiting) {
+      status_json = json;
+      MockClock::time += std::chrono::seconds(1);
+      OmcKitFind::Poll();
+      CHECK(OmcKit::detail::awaiting_verdict == waiting && !aborts && mock_reports == 1);
+    };
+    const char* confirmed = R"({"set_result":{"id":"0123456789abcdef0123456789abcdef","status":"confirmed"}})";
+    const char* pending = R"({"set_result":{"id":"0123456789abcdef0123456789abcdef","status":"pending"}})";
+    if (refused)
+    {
+      verdict(confirmed, false);
+      CHECK(OSD::last == "Couldn't submit the ranked set. Result unconfirmed.");
+    }
+    else
+    {
+      verdict(R"({"set_result":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"confirmed"}})", true);
+      verdict(R"({"set_result":{"id":"0123456789abcdef0123456789abcdef","status":"organizer"}})", true);
+      CHECK(OSD::last.empty());
+      verdict(pending, true);
+      CHECK(OSD::last == "Waiting for ranked set confirmation.");
+      OSD::last.clear();
+      verdict(pending, true);
+      CHECK(OSD::last.empty());
+      if (which == "--app-ranked-requeue" || which == "--app-ranked-late")
+      {
+        const bool late = which == "--app-ranked-late";
+        status_json = late ? confirmed : pending;
+        // Detach above proved that link.done ran. Give the next search a driver again.
+        room = false;
+        private_event = -1;
+        CHECK(OmcKit::Install({}, {.save = [](int64_t) {}, .load = [](uint32_t) { return false; }}));
+        OmcKit::PatchHooks(Core::System::GetInstance());
+        search(++generation, target.target_json);
+        CHECK(!queue_request.empty() && OmcKitFind::Searching() && !OmcKit::detail::awaiting_verdict);
+        CHECK(OSD::last == (late ? "Ranked set confirmed." : "Previous ranked set still unconfirmed."));
+      }
+      else if (which == "--app-ranked-void")
+      {
+        verdict(R"({"set_result":{"id":"0123456789abcdef0123456789abcdef","status":"void"}})", false);
+        CHECK(OSD::last == "Ranked set voided.");
+      }
+      else
+      {
+        verdict(confirmed, false);
+        CHECK(OSD::last == "Ranked set confirmed.");
+      }
+    }
+    OSD::last.clear();
+    verdict(confirmed, false);
+    CHECK(OSD::last.empty());
+    OmcKit::Detach();
+    OmcKitFind::ShutdownClient();
+    return 0;
+  }
+#ifdef BO_YOUGAME_CARD
+  if (argc == 2 && !std::strcmp(argv[1], "--app-direct"))
+  {
+    mock_transport = YG_TRANSPORT_STDIO;
+    using namespace OmcKit::PPOM;
+    const char* offered = R"({"app":true,"signedIn":true,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["unranked","direct"]})";
+    app_hello = offered;
+    OmcKitFind::Poll();
+    CHECK(mock_ready && mock_client_caps.find(" omcdirect") != mock_client_caps.npos);
+    mock_ready(nullptr);
+    const auto offer = app_direct_offer.load();
+    CHECK(offer && mock_code_body.empty() && app_direct_code.Read().empty());
+    OmcKitFind::Poll();
+    CHECK(mock_code_body == "{}" && sign_in_answer);
+    yg_result reply{1, R"({"code":"A#42"})"};
+    reply.id = 2;
+    sign_in_answer(nullptr, &reply);
+    CHECK(app_direct_code.Read().empty());
+    reply.id = 1;
+    sign_in_answer(nullptr, &reply);
+    CHECK(app_direct_code.Read() == "A#42" && !app_direct_code.TakeRequest());
+    uint64_t generation = 0;
+    const auto search = [&](const std::string& target) {
+      queue_request.clear();
+      find_method.clear();
+      OmcKitPool::Search(++generation, [](uint64_t) { return true; }, [](uint64_t) { return false; },
+                         target.c_str());
+    };
+    const auto first = OfferedDirectTarget(1, offer, "PLAY#314");
+    search(first.target_json);
+    CHECK(find_method == "direct" && queue_request.find(R"("direct":"PLAY#314")") != queue_request.npos);
+    CHECK(queue_request.find("bo_offer") == queue_request.npos);
+    CHECK(queue_request.find(R"("account":"auto")") != queue_request.npos);
+    CHECK(queue_request.find(R"("guest":false)") != queue_request.npos);
+    CHECK(queue_request.find(R"("staging":true)") != queue_request.npos);
+    CHECK(queue_request.find("connect_code") == queue_request.npos && queue_request.find("player_name") == queue_request.npos);
+    status_json = R"({"code":"choose_opponent_game"})";
+    private_event = YG_MATCH_FAILED;
+    OmcKitFind::Poll();
+    CHECK(OmcKit::PPOM::direct_refusal.Asking(generation));
+    CHECK(!OmcKit::PPOM::direct_refusal.Asking(generation + 1));
+    private_event = -1;
+    status_json.clear();
+    for (unsigned source : {1u, 2u})
+    {
+      search(OfferedDirectTarget(generation + 1, offer, "PLAY#314", source).target_json);
+      CHECK(find_method == "direct" && queue_request.find("PLAY#314") != queue_request.npos);
+      CHECK(queue_request.find(source == 1 ? R"("opponent_game":"yougame")" :
+                                           R"("opponent_game":"brawl-online")") != queue_request.npos);
+      CHECK(queue_request.find(R"("guest":false)") != queue_request.npos);
+      OmcKitFind::Cancel();
+    }
+    search(OmcKit::PPOM::DirectTarget(2, "PLAY#314", "BO#23").target_json);
+    CHECK(queue_request.empty() && find_method.empty());
+    search(OfferedDirectTarget(3, offer, "TEST#12").target_json);
+    CHECK(find_method == "direct" && queue_request.find("TEST#12") != queue_request.npos);
+    CHECK(queue_request.find("PLAY#314") == queue_request.npos);
+    queue_request.clear();
+    status_json = R"({"code":"code_required"})";
+    private_event = YG_MATCH_FAILED;
+    OmcKitFind::Poll();
+    CHECK(!OmcKitFind::Searching() && queue_request.empty());
+    private_event = -1;
+    status_json.clear();
+    mock_ready(nullptr);
+    CHECK(app_direct_offer && app_direct_offer != offer && app_direct_code.Read().empty());
+    // A late code refusal for the old player must not sign out this player.
+    const yg_result expired{0, "", "signedOut"};
+    sign_in_answer(nullptr, &expired);
+    CHECK(app_direct_offer && !app_direct_signed_out);
+    OmcKitFind::Poll();
+    sign_in_answer(nullptr, &expired);
+    CHECK(!app_direct_offer && app_direct_signed_out && app_direct_code.Read().empty());
+    mock_ready(nullptr);
+    CHECK(app_direct_offer && !app_direct_signed_out && app_direct_code.Read().empty());
+    app_direct_code.Answer(offer, "A#42");
+    CHECK(app_direct_code.Read().empty());
+    search(first.target_json);
+    CHECK(queue_request.empty() && find_method.empty());
+    // The ticket may fail before a push. The cached hello still says signed in.
+    const auto ticket = OfferedDirectTarget(1, app_direct_offer, "A#42");
+    search(ticket.target_json);
+    CHECK(find_method == "direct" && OmcKitFind::Searching());
+    status_json = R"({"code":"signedOut"})";
+    private_event = YG_MATCH_FAILED;
+    OmcKitFind::Poll();
+    CHECK(!OmcKitFind::Searching() && !app_direct_offer && app_direct_signed_out);
+    CHECK(std::string_view(DirectUnavailable()).starts_with("Sign in"));
+    private_event = -1;
+    status_json.clear();
+    search(ticket.target_json);
+    CHECK(queue_request.empty() && find_method.empty());
+    for (const auto* event : {"signedOut", "accountChanged", "signInExpired"})
+    {
+      mock_ready(nullptr);
+      CHECK(!app_direct_signed_out);
+      const auto fresh = OfferedDirectTarget(1, app_direct_offer, "A#42");
+      search(fresh.target_json);
+      CHECK(find_method == "direct" && OmcKitFind::Searching());
+      mock_push(nullptr, event, "{}");
+      OmcKitFind::Poll();
+      CHECK(!OmcKitFind::Searching());
+      CHECK(!app_direct_offer && app_direct_code.Read().empty());
+      CHECK(app_direct_signed_out == (std::string_view(event) != "accountChanged"));
+      search(fresh.target_json);  // stale hello still names the previous player
+      CHECK(queue_request.empty() && find_method.empty());
+    }
+    for (const char* denied : {
+        R"({"signedIn":true,"netBroker":{"version":1,"mode":"yougame"}})",
+        R"({"signedIn":true,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct2"]})",
+        R"({"signedIn":true,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":{"0":"direct"}})",
+        R"({"signedIn":true,"netBroker":{"version":2,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"signedIn":true,"netBroker":{"version":1,"mode":"other"},"omcMenuModes":["direct"]})",
+        R"({"account":"test","netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":true,"account":"test","signedIn":false,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":true,"account":"test","signedIn":1,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":1,"signedIn":true,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":true,"signedIn":true,"playerPending":"false","netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":true,"account":"guest","netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":true,"signedIn":true,"playerPending":true,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":false,"signedIn":true,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})",
+        R"({"app":true,"signedIn":true,"siteUrl":"https://yougame.co","netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})"})
+    {
+      app_hello = denied;
+      mock_ready(nullptr);
+      CHECK(!app_direct_offer);
+      search(first.target_json);
+      CHECK(queue_request.empty() && find_method.empty());
+    }
+    app_hello = R"({"app":true,"signedIn":false,"netBroker":{"version":1,"mode":"yougame"},"omcMenuModes":["direct"]})";
+    mock_ready(nullptr);
+    search(first.target_json);
+    CHECK(queue_request.empty() && find_method.empty());
+    OmcKitFind::ShutdownClient();
+    OmcKit::Detach();
+    return 0;
+  }
+#endif
   if (argc == 2 && !std::strcmp(argv[1], "--app-search"))
   {
     // Started from the app: "update required" (2) keeps the code page open, signed in stays signed in.
@@ -1845,11 +2229,33 @@ int main(int argc, char** argv)
     OmcKitFind::Poll();
     const auto first = host.Wait().generation;
     CHECK(OmcKitFind::HostedRoom(first).empty());
+    CHECK(!OmcKitFind::ShowHostedCode(first, "KFQB"));  // old library
     private_event = -1;
+    // The ticket can name the room before Native releases its alias. No phase event is required.
+    status_json = R"({"room":"abc123def456","room_welcomed":false})";
+    OmcKitFind::Poll();
+    CHECK(OmcKitPool::Pending(first) && OmcKitFind::HostedRoom(first).empty());
+    CHECK(!OmcKitFind::ShowHostedCode(first, "KFQB"));
+    status_json = R"({"room":"abc123def456","room_code":"KFQB","room_welcomed":true})";
+    OmcKitFind::Poll();
+    CHECK(OmcKitFind::ShowHostedCode(first, "KFQB"));
+    CHECK(!OmcKitFind::ShowHostedCode(first + 1, "KFQB") && !OmcKitFind::ShowHostedCode(first, "BCDF"));
+    for (const auto* changed : {R"({"room":"abc123def456","room_code":"KFQB","room_welcomed":false})",
+                                R"({"room":"abc123def456","room_welcomed":false})",
+                                R"({"room":"zzzzzzzzzzzz","room_code":"KFQB","room_welcomed":true})",
+                                R"({"room":"abc123def456","room_code":"BCDF","room_welcomed":true})",
+                                R"({"room":"abc123def456","room_code":"KFQB","room_welcomed":"true"})"})
+    {
+      status_json = changed;
+      OmcKitFind::Poll();
+      CHECK(!OmcKitFind::ShowHostedCode(first, "KFQB"));
+      CHECK(OmcKitFind::HostedRoom(first) == "abc123def456");
+    }
     status_json = R"({"room":"abc123def456","mode":"unranked","room_code":"KFQB","create_room":true,"until":1800001800000})";
     OmcKitFind::Poll();
     CHECK(OmcKitFind::HostedRoom(first) == "abc123def456");
     CHECK(OmcKitFind::HostedRoom(first + 1).empty());
+    CHECK(!OmcKitFind::ShowHostedCode(first, "KFQB"));  // no welcome field
     if (!std::strcmp(argv[1], "--room-renew"))
     {
       const auto before = cancels;
@@ -1901,6 +2307,12 @@ int main(int argc, char** argv)
     status_json = R"({"phase":"room","room":"abc123def456"})";
     OmcKitFind::Poll();
     host.Confirm(OmcKitFind::HostedRoom(host.Wait().generation));
+    status_json = R"({"room":"abc123def456","room_code":"KFQB","room_welcomed":false})";
+    OmcKitFind::Poll();
+    CHECK(!OmcKitFind::ShowHostedCode(host.Wait().generation, "KFQB"));
+    status_json = R"({"room":"abc123def456","room_code":"KFQB","room_welcomed":true})";
+    OmcKitFind::Poll();
+    CHECK(OmcKitFind::ShowHostedCode(host.Wait().generation, "KFQB"));
     host.Mirror("KFQB", now + 2min);
     CHECK(host.Wait().generation && !host.Expired(now + 2min));
     private_event = YG_MATCH_FAILED;
@@ -1922,7 +2334,9 @@ int main(int argc, char** argv)
     OmcKit::Detach();
     return 0;
   }
-  if (argc == 2 && std::string_view(argv[1]).starts_with("--private-"))
+  if (argc == 2 && (!std::strcmp(argv[1], "--private-direct") ||
+                    !std::strcmp(argv[1], "--private-create_room") ||
+                    !std::strcmp(argv[1], "--private-room")))
   {
     using namespace OmcKit::PPOM;
     app_hello = R"({"app":false,"signedIn":false})";
@@ -1965,6 +2379,200 @@ int main(int argc, char** argv)
     OmcKit::Detach();
     return 0;
   }
+#ifdef BO_YOUGAME_CARD
+  if (argc == 2 && !std::strcmp(argv[1], "--private-teams"))
+  {
+    omc_config_v4 grant{};
+    grant.mode = "2v2";
+    auto& r = grant.roster;
+    r.n_ports = r.n_peers = 4;
+    r.policy.friends = 1;
+    r.policy.queue = OMC_QUEUE_UNRANKED;
+    r.policy.drop_policy = OMC_DROP_VOID_ALL;
+    for (int i = 0; i < 4; ++i)
+    {
+      r.ports[i].port = r.ports[i].peer_id = i;
+      r.ports[i].team_id = i / 2;
+    }
+    const auto valid = [&] { return OmcKit::detail::SharedGroup(grant, "2v2", true, true); };
+    for (grant.local_peer = 0; grant.local_peer < 4; ++grant.local_peer)
+      CHECK(valid());
+    CHECK(!valid());
+    grant.local_peer = 1;
+    r.ports[2].team_id = 0;
+    CHECK(!valid());
+    r.ports[2].team_id = 1;
+    r.ports[1].peer_id = 0;
+    CHECK(!valid());
+    r.ports[1].peer_id = 1;
+    CHECK(valid());
+    mock_transport = YG_TRANSPORT_STDIO;
+    constexpr auto missing = R"({"app":true,"signedIn":true,"netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    constexpr auto account = R"({"omcNativeRooms":1,"omcMenuModes":["unranked","room-2v2"],"app":true,"signedIn":true,"netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    constexpr auto guest = R"({"app":true,"signedIn":false,"netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    app_hello = account;
+    uint64_t generation = 0;
+    const auto search = [&](const std::string& json) {
+      queue_request.clear();
+      find_method.clear();
+      private_event = 0;
+      status_json.clear();
+      OmcKitPool::Search(++generation, [](uint64_t) { return true; }, [](uint64_t) { return false; }, json.c_str());
+    };
+    const auto refused = [&](const char* answer) {
+      queue_request.clear();
+      find_method.clear();
+      status_json = answer;
+      private_event = YG_MATCH_FAILED;
+      OmcKitFind::Poll();
+      private_event = 0;
+    };
+    const auto ticket = [&](const char* method, const char* field) {
+      CHECK(find_method == method && queue_request.find(field) != std::string::npos);
+      for (const char* required : {R"("mode":"2v2")", R"("pool":"omc-1:pplus-2v2")", R"("guest":false)",
+                                   R"("queue":"private")", R"("room_lobby":true)", R"("players":4)",
+                                   R"("seats":1)", R"("seatsPerComputer":1)", R"("own_mm":"brawlonline")"})
+        CHECK(queue_request.find(required) != std::string::npos);
+      for (const char* absent : {"player_name", "account", "omc_find_pair", "casual", "omc_pair",
+                                 "connect_code", R"("guest":true)", "omc_engine_release", "copy_build"})
+        CHECK(queue_request.find(absent) == std::string::npos);
+    };
+    OmcKit::PPOM::RoomSearch room;
+    room.Mirror("KFQB", {}, "2v2");
+    const auto create = room.Wait().target_json;
+    constexpr auto hint = R"({"code":"room_mode","room_mode":"2v2"})";
+    OmcKit::PPOM::RoomSearch typed;
+    CHECK(typed.Join("KFQB", true));
+    const auto closed = [&] {
+      search(create);
+      CHECK(queue_request.empty() && !OmcKitPool::Pending(generation));
+      search(typed.Wait().target_json);
+      CHECK(find_method == "room" && queue_request.find("unranked") != std::string::npos);
+      refused(hint);
+      CHECK(queue_request.empty() && !OmcKitPool::Pending(generation));
+    };
+    closed();  // Native .38, even with the exact offer
+    CHECK(OmcKitFind::LastResult().reason == "unsupported_version");
+    mock_signed_team_transport = true;
+    app_hello = missing;
+    closed();
+    for (const char* fields : {R"("omcNativeRooms":1)", R"("omcMenuModes":["room-2v2"])",
+                               R"("omcNativeRooms":true,"omcMenuModes":["room-2v2"])",
+                               R"("omcNativeRooms":1,"omcMenuModes":["room-2v2-local","random-2v2","2v2"])",
+                               R"("omcNativeRooms":1,"omcMenuModes":{"0":"room-2v2"})",
+                               R"("omcNativeRooms":1,"omcMenuModes":["room-2v2"],"account":"guest")"})
+    {
+      const auto no_offer = std::string("{") + fields + "," + (missing + 1);
+      app_hello = no_offer.c_str();
+      closed();
+    }
+    app_hello = missing;
+    search(typed.Wait().target_json);
+    app_hello = account;
+    refused(hint);
+    CHECK(queue_request.empty());  // cannot pick up a late offer mid-lookup
+    search(typed.Wait().target_json);
+    mock_signed_team_transport = false;
+    refused(hint);
+    CHECK(queue_request.empty());
+    mock_signed_team_transport = true;
+    search(typed.Wait().target_json);
+    app_hello = missing;
+    refused(hint);
+    CHECK(queue_request.empty());
+    app_hello = account;
+    search(create);
+    ticket("create_room", R"("room_code":"KFQB")");
+    private_event = -1;
+    app_hello = missing;
+    OmcKitFind::Poll();
+    CHECK(!OmcKitFind::Searching() && !OmcKitPool::Pending(generation));
+    app_hello = account;
+    search(create);
+    ticket("create_room", R"("room_code":"KFQB")");
+    refused(R"({"code":"account_required"})");
+    CHECK(queue_request.empty() && !OmcKitPool::Pending(generation));
+    app_hello = R"({"omcNativeRooms":1,"omcMenuModes":["unranked","room-2v2"],"app":null,"account":"test","netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    search(create);
+    ticket("create_room", R"("room_code":"KFQB")");
+    app_hello = R"({"signedIn":false,"account":"test","netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    search(create);
+    CHECK(queue_request.empty());
+    app_hello = R"({"player":{"name":"Player"},"netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    search(create);
+    CHECK(queue_request.empty());
+    app_hello = account;
+    room.Confirm("abcd1234abcd");
+    room.Retry({}, "unreachable");
+    room.Mirror("KFQB", OmcKit::PPOM::RoomSearch::Clock::time_point{} + std::chrono::seconds(3), "2v2");
+    search(room.Wait().target_json);
+    ticket("room", R"("room":"abcd1234abcd")");
+    for (const auto* invalid : {"abcd1234abcde", "abcd-234abcd"})
+    {
+      auto bad = room.Wait().target_json;
+      bad.replace(bad.find("abcd1234abcd"), 12, invalid);
+      search(bad);
+      CHECK(queue_request.empty());
+    }
+    for (const auto* alias : {"KFQB", "YBCF"})
+    {
+      CHECK(room.Join(alias, true));
+      search(room.Wait().target_json);
+      CHECK(find_method == "room" && queue_request.find("unranked") != std::string::npos);
+      refused(hint);
+      ticket("room", (std::string(R"("room":")") + alias + '"').c_str());
+      refused(hint);
+      CHECK(queue_request.empty() && !OmcKitPool::Pending(generation));
+    }
+    search(room.Wait().target_json);
+    app_hello = R"({"app":true,"signedIn":true,"playerPending":true,"netBroker":{"mode":"yougame"},"siteUrl":"https://staging.yougame.co"})";
+    refused(hint);
+    CHECK(queue_request.empty());
+    app_hello = account;
+    search(room.Wait().target_json);
+    app_hello = guest;
+    refused(hint);
+    CHECK(queue_request.empty() && OmcKitFind::LastResult().reason == "account_required");
+    search(create);
+    CHECK(queue_request.empty() && OmcKitFind::LastResult().reason == "account_required");
+    search(room.Wait().target_json);
+    app_hello = account;
+    refused(hint);
+    CHECK(queue_request.empty());
+    app_hello = R"({"app":true,"signedIn":true,"netBroker":{"mode":"yougame"},"siteUrl":"https://yougame.co"})";
+    search(create);
+    CHECK(queue_request.empty());
+    app_hello = account;
+    search(room.Wait().target_json);
+    refused(R"({"code":"room_mode","mode":"2v2"})");
+    CHECK(queue_request.empty());
+    search(room.Wait().target_json);
+    CHECK(mock_push && mock_ready);
+    mock_push(nullptr, "signedOut", "{}");
+    refused(hint);
+    CHECK(queue_request.empty());
+    search(create);
+    CHECK(queue_request.empty());
+    for (const auto* event : {"accountChanged", "signInExpired", "signedOut"})
+    {
+      mock_ready(nullptr);
+      search(create);
+      ticket("create_room", R"("room_code":"KFQB")");
+      private_event = -1;
+      mock_push(nullptr, event, "{}");
+      OmcKitFind::Poll();
+      CHECK(!OmcKitFind::Searching() && !OmcKitPool::Pending(generation));
+    }
+    mock_ready(nullptr);
+    search(create);
+    ticket("create_room", R"("room_code":"KFQB")");
+    search(create.substr(0, create.size()-1) + R"(,"seats":2})");
+    CHECK(queue_request.empty());
+    OmcKitFind::Cancel();
+    OmcKit::Detach();
+    return 0;
+  }
+#endif
   if (argc == 2 && !std::strcmp(argv[1], "--other-version"))
   {
     app_hello = R"({"app":false,"signedIn":false})";
@@ -2041,6 +2649,31 @@ int main(int argc, char** argv)
                          target.c_str());
       return queue_request;
     };
+#ifndef _WIN32  // Windows cannot hold an empty variable
+    {
+      // A group's search without the app's site: the build's own site signs it, unless the app
+      // started this game. A marker that is set but empty is no app.
+      const auto* saved = app_hello;
+      app_hello = R"({"app":false,"signedIn":false})";
+      const auto twos = std::find_if(std::begin(OmcKit::PPOM::routes), std::end(OmcKit::PPOM::routes),
+                                     [](const auto& r) { return r.mode == Mode::Twos; });
+      CHECK(twos != std::end(OmcKit::PPOM::routes) && !request(twos->Json()).empty());
+      for (const char* marker : {"YOUGAME_STDIO", "YOUGAME_BRIDGE"})
+      {
+        setenv(marker, "", 1);
+        CHECK(!request(twos->Json()).empty());
+        setenv(marker, "legacy", 1);
+        CHECK(request(twos->Json()).empty());
+        unsetenv(marker);
+      }
+      setenv("YOUGAME_STDIO", "", 1);
+      setenv("YOUGAME_BRIDGE", "", 1);
+      CHECK(!request(twos->Json()).empty());
+      unsetenv("YOUGAME_STDIO");
+      unsetenv("YOUGAME_BRIDGE");
+      app_hello = saved;
+    }
+#endif
     for (const auto& route : OmcKit::PPOM::routes)
     {
       if (route.mode == Mode::Party)
@@ -2282,6 +2915,21 @@ int main(int argc, char** argv)
         CHECK(std::string_view(OmcKit::PPOM::RoomError(result.reason)) == fixture.line);
       }
     }
+    // Only Native's own create refusal can retire these letters.
+    for (const auto& target : {host, rooms.Wait()})
+    {
+      CHECK(!request(target.target_json).empty());
+      private_event = YG_MATCH_FAILED;
+      status_json = R"({"code":"room_code_taken","error":"Those letters are taken."})";
+      OmcKitFind::Poll();
+      CHECK(OmcKitFind::CreateFailed(generation) == (target.code == "KFQB"));
+      CHECK(!OmcKitFind::CreateFailed(generation + 1));
+      CHECK((OmcKitFind::LastResult().reason == "room_code_taken") == (target.code == "KFQB"));
+    }
+    CHECK(!request(host.target_json).empty());
+    status_json = R"({"code":"rate","retry_after":7})";
+    OmcKitFind::Poll();
+    CHECK(OmcKitFind::LastResult().retry_after_ms == 7000);
     // A future refusal can carry prose, never a service name, code or URL.
     for (const std::string message : {"This seat belongs to a different session.", "Try Orca instead.",
                                       "Cross-play is busy.", "Use YBCF.", "See example.com.", "bad_request"})
@@ -2538,6 +3186,18 @@ int main(int argc, char** argv)
         OmcKit::GameSession::Active());
   lock.game = 2;
   CHECK(!callbacks.picks(ctx, mine, sizeof mine));
+  // A room by code (Open) has 100 seconds, a public search (Single) keeps 60: the time the session
+  // gets and the seconds the menu shows.
+  const unsigned time = series ? 100 : 60;
+  CHECK(second_pick == time * 1000000);
+  const auto picked = [](std::chrono::steady_clock::time_point at) {
+    std::lock_guard guard(OmcKit::detail::event_lock);
+    OmcKit::detail::game.first_pick = at;
+  };
+  picked(std::chrono::steady_clock::now());
+  const unsigned shown = OmcKit::PPOM::Lobby().ready_seconds;
+  CHECK(shown <= time && shown + 5 >= time);
+  picked({});
   lock.game = 1;
   lock.stage_pick = 0xfffe;
   CHECK(!callbacks.picks(ctx, mine, sizeof mine));
@@ -2613,30 +3273,44 @@ int main(int argc, char** argv)
     CHECK(OmcKit::PPOM::Lobby().remote_ready && !callbacks.picks(ctx, mine, sizeof mine));
     CHECK(stage_preview.size() == 21 && stage_preview[4] == lock.char_kind);
     stage_preview.clear();
-    // Whoever is late sees the time left: 60 seconds from the opponent's pick, which nothing extends. It runs until
+    // Whoever is late sees the time left: 100 seconds from the opponent's pick, which nothing extends. It runs until
     // the whole pick is sent. The player's own bit tells whether the fighter or only the stage is still open.
     const unsigned own = 1u << css.local_port, both = 3;
     const auto shows = [&](int least, int most, unsigned ports) {
       const auto now = OmcKit::PPOM::Lobby();
       return now.ready_seconds >= least && now.ready_seconds <= most && now.ready_ports == ports;
     };
-    CHECK(shows(50, 60, both));
+    CHECK(shows(90, 100, both));
     lock.stage_pick = 0xffff;  // no stage yet, said the other way
-    CHECK(shows(50, 60, both) && !callbacks.picks(ctx, mine, sizeof mine) && stage_preview.empty());
+    CHECK(shows(90, 100, both) && !callbacks.picks(ctx, mine, sizeof mine) && stage_preview.empty());
     lock.stage_pick = 0x21;
     CHECK(shows(0, 0, both));
     lock.stage_pick = 0xfffe;
     lock.ready = false;
-    CHECK(shows(50, 60, both & ~own));
+    CHECK(shows(90, 100, both & ~own));
     const auto earlier = [](int seconds) {
       std::lock_guard guard(OmcKit::detail::event_lock);
       OmcKit::detail::game.first_pick -= std::chrono::seconds(seconds);
     };
-    earlier(45);
+    earlier(85);
     callbacks.note(ctx, "their-pick", "The other player picked");
     CHECK(shows(5, 15, both & ~own));
+    // The last seconds, as the menu reads them (pick_clock.h): the fighter first, then the stage.
+    const auto fighter_due = [] {
+      const auto now = OmcKit::PPOM::Lobby();
+      return PickClock::fighterDue(now.ready_seconds, now.ready_ports, now.local_port);
+    };
+    const auto stage_due = [] {
+      const auto now = OmcKit::PPOM::Lobby();
+      return PickClock::stageDue(now.ready_seconds, now.ready_ports, now.local_port);
+    };
+    CHECK(!fighter_due() && !stage_due());
+    earlier(11);
+    CHECK(fighter_due() && !stage_due());
     lock.ready = true;
-    CHECK(shows(5, 15, both));
+    CHECK(!fighter_due() && stage_due());
+    earlier(-11);
+    CHECK(shows(5, 15, both) && !stage_due());
     earlier(15);
     CHECK(!OmcKit::PPOM::Lobby().ready_seconds && OmcKit::PPOM::Lobby().remote_ready);
     lock.ready = true;

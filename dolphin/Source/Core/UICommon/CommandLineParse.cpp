@@ -1,6 +1,7 @@
 // Copyright 2017 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "BoYouGameCard.h"
 #include "UICommon/CommandLineParse.h"
 
 #include <list>
@@ -104,8 +105,12 @@ std::unique_ptr<optparse::OptionParser> CreateParser(ParserOptions options)
       .dest("harness_port")
       .metavar("<port>")
       .type("string")
+#ifdef BO_YOUGAME_CARD
+      .help("Ignored in this build.");
+#else
       .help("Start the automation harness control server on 127.0.0.1:<port> "
             "(see docs/harness-protocol.md; PPR_HARNESS_PORT is used if absent)");
+#endif
   parser->add_option("--mods-room")
       .action("store")
       .dest("mods_room")

@@ -29,6 +29,50 @@ int main()
 
   using namespace std::chrono_literals;
   const auto now = RoomSearch::Clock::time_point{};
+  for (const auto reason : {"busy", "rate"})
+  {
+    RoomSearch delayed;
+    delayed.Mirror("KFQB", now);
+    const auto attempt = delayed.Wait();
+    delayed.Retry(now, reason, 7000);
+    delayed.Mirror("KFQB", now + 6999ms);
+    CHECK(!delayed.Wait().generation);
+    delayed.Mirror("KFQB", now + 7s);
+    CHECK(delayed.Wait().generation && !delayed.Matches(attempt.generation));
+    CHECK(delayed.Wait().target_json == attempt.target_json);
+
+    delayed.Retry(now + 7s, reason, 8000);
+    delayed.Close();
+    CHECK(!delayed.Hosting() && !delayed.Wait().generation);
+    CHECK(delayed.Join("YKFB"));  // No pending create can replace this join.
+    CHECK(delayed.Wait().target_json == first.target_json);
+    delayed.Close();
+    delayed.Mirror("BCDF", now + 14s, "2v2");
+    CHECK(!delayed.Wait().generation);
+    delayed.Mirror("BCDF", now + 15s, "2v2");
+    CHECK(delayed.Wait().seats == 4 && delayed.Wait().code == "BCDF");
+    CHECK(delayed.Wait().target_json.find(R"("room_code":"BCDF")") != std::string::npos);
+    delayed.Confirm("abc123def456");
+    delayed.Retry(now + 15s, reason, 6000);
+    delayed.Mirror("BCDF", now + 20s, "2v2");
+    CHECK(!delayed.Wait().generation);
+    delayed.Mirror("BCDF", now + 21s, "2v2");
+    CHECK(delayed.Wait().target_json.find(R"("room":"abc123def456")") != std::string::npos);
+  }
+
+  for (const auto& [reason, start] : {
+           std::pair{"room_code_taken", "Those letters are taken"},
+           {"room_host_disabled", "Hosting is off"}, {"room_host_unavailable", "This version can't host"},
+           {"account_required", "Sign in to YouGame"}, {"missing_fingerprint", "Couldn't check"},
+           {"build_mismatch", "Game versions don't match"}, {"update_required", "Update your game"},
+           {"unsupported_version", "Update your game"}, {"rate", "Too many tries"}, {"busy", "Hosting is busy"},
+           {"unexpected server text", "Couldn't open the lobby"}})
+  {
+    const std::string_view line = HostRefusal(reason);
+    CHECK(line.starts_with(start) && line.ends_with("hold B to go back."));
+    CHECK(line.size() < 64 && line.find_first_of(".!?") == line.size() - 1);
+  }
+
   room.Mirror("YKFB", now);
   CHECK(!room.Hosting());
   room.Mirror("KFQB", now);

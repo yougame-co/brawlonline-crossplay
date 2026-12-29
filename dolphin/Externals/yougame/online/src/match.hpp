@@ -1,5 +1,5 @@
-// Match flow ported, without Qt, from YouGame's own Dolphin plugin code (YouGameMatch, which YouGame
-// wrote; MIT here like the rest of this library).
+// YouGame native match flow.
+// Written by YouGame and distributed under the MIT license.
 #pragma once
 #include <atomic>
 #include <map>
@@ -88,27 +88,34 @@ public:
   int pairId(char* out);
   int roomCommand(const char* command,int64_t revision,int team,const char* id);
   uint64_t resetSnapshot(bool newFind = false, bool paired = false); // calling thread, before posting find/cancel
-  void leavingRoom() { std::lock_guard lock(snapshot_); openRoom_.clear(); otherVersion_=0; } // calling thread, before posting over
+  void leavingRoom() { std::lock_guard lock(snapshot_); openRoom_.clear(); roomOpen_=false; otherVersion_=0; } // calling thread, before posting over
   bool sameRoom(const std::string& mode, const std::string& target) const; // calling thread: already in that room
   std::shared_ptr<const PoolFind> poolFind() const {
     std::lock_guard lock(snapshot_);
     return poolFind_;
   }
+  bool holdInvite(const json::Value&);
   bool claimHelloRoom() { if (joinedHello_) return false; joinedHello_=true; return true; }
+  bool currentFind() const {
+    std::lock_guard lock(snapshot_);
+    return runningFind_==requestedFind_;
+  }
   bool requestedHello(int64_t id) const {
     const auto it=pending_.find(id);
-    return it!=pending_.end() && it->second.generation==generation_ && it->second.type=="hello";
+    return it!=pending_.end() && it->second.generation==generation_ && it->second.type=="hello" && currentFind();
   } // loop thread
   bool guest() const { return active_.guest && (mode_=="queue" || mode_=="room"); }
   bool matchActive() const { return phase_=="matched"; } // from link publication through teardown, including guests
+  bool idle() const { return phase_=="idle"; }
   int64_t playing() const { return withoutApp_ && !guest() && phase_=="matched" ? conn_ : 0; }
+  std::vector<Rooms::Seat> sets() const; // loop thread
   bool localBroker() const { return guest() || localAccount_; }
   void find(const std::string& mode, const std::string& target);
   void find(const std::string& mode, const std::string& target, MatchConfig active, uint64_t request = 0);
   void cancel();
   void newerVersion(bool out) { std::lock_guard lock(snapshot_); newerVersion_=out; } // information only
   void retireBroker(); // room access belongs to this site and game
-  void leave(bool cancelSearch); // explicit game action, distinct from a driver or socket ending
+  void leave(bool cancelSearch, uint64_t request = 0); // explicit game action, distinct from a driver or socket ending
   int setReport(const char* id, const int* games, size_t count);
   int setAbort(const char* id);
   // The dual queue (yougame_online.h hold): pause or resume this queue's ticket.
@@ -119,6 +126,7 @@ public:
   std::function<void(const std::string&)> onResult;
   std::function<void()> onOver;
   void receipt(const std::string& bytes);
+  bool compared(int64_t id,bool compatible);
   void tick();
   // True: a private answer or connection event. Other pushes may still matter to this flow.
   enum class Broker { Current, App, Local };
@@ -145,11 +153,15 @@ private:
   bool guestRoom() const { return mode_=="room" && guest(); }
   // Direct or a four-letter room with the YouGame account. The site knows the player's own connect code.
   bool codeSearch_ = false;
+  std::string hostedRoom_, hostedAlias_; // last host reservation, for a fresh Find by long id
   std::string codeRoom_; // the long id behind the last one. The next game goes back to it, no invite needed.
   bool accountDirect() const { return directUntil_ && !guest(); }
   bool accountCode() const { return (codeSearch_ || directUntil_) && !guest(); }
+  bool signedTeamRoom() const { return roomLobby_ && accountCode() && !active_.freeForAll(); }
   bool codeRoom() const { return guestRoom() || accountCode(); }
   bool codeAnswered(const V& result) const;
+  struct CodeSeat { bool guest; std::string player; };
+  std::optional<CodeSeat> codeSeat_,lastCodeSeat_;
   void roomRefused(const V&);
   void roomEnded(const std::string& text, const std::string& code);
   // roomGone_: this seat's room is over, so nothing rejoins it; a match on its own link plays on.
@@ -185,6 +197,7 @@ private:
   };
   std::vector<Delegation> localSeats_;
   int64_t guestSkew_ = 0; // seconds ahead of the local clock for this Find
+  bool clockOff_ = false; // only this PC's own clock spoke against a signed-in seat or its ticket
   void findKey(bool paired = false);
   void connect(const std::string& room);
   void frame(const V&, bool held = false);
@@ -198,7 +211,9 @@ private:
     int64_t goneAt=0;
     bool abort=false, sent=false, final=false, accepted=false;
     bool organizer=false; // decided by the organizer: a finished report still goes to them
-    bool lost=false; // a tournament match whose room is gone, so no verdict can come any more
+    bool lost=false; // its room is gone, so no verdict can come any more
+    bool gone=false; // Rooms refused the way back, or this library has no ticket for it
+    bool kept=false; // the sign-in ended meanwhile: the ticket is never renewed, so its first 401 ends it
   };
   struct Cup {
     std::string match, status;
@@ -219,12 +234,15 @@ private:
     int64_t giveUpAt=0, goneAt=0, conn=0, retryAt=0, until=0, pingAt=0;
     int delay=1000;
     bool done=false, opening=false, sent=false, accepted=false, cup=false, organizer=false;
+    bool guest=false, kept=false;
+    std::optional<uint64_t> left; // the player cancelled, and this was the last request then
   };
   std::vector<std::shared_ptr<SetDelivery>> deliveries_;
   // Longer than any set at Rooms. The PC's own clock can be hours off, so it never ends a set.
   static constexpr int64_t setWait=10800000;
   // True once Rooms has kept answering that this set's room or its ticket is over.
-  bool setGone(const V& close,int64_t& since) const;
+  bool setGone(const V& close,int64_t& since,bool kept) const;
+  void deliveryLost(SetDelivery&);
   std::string setFrame(const std::string& id,const std::string& games) const;
   void detachSet();
   void pumpDeliveries();
@@ -314,6 +332,9 @@ private:
   void tellMatchFailed(const std::string& text, const char* reason);
   void failMatch(const std::string&, bool ours = false, const char* reason = nullptr);
   void searchAgain();
+  void reconnectQueue(bool silent);
+  int64_t queueHeardAt_ = 0;
+  int queueReconnects_ = 0;
   void searchExpired();
   void rejoin();
   void fail(const std::string&, const char* reason = nullptr, std::string code = "other");
@@ -338,6 +359,13 @@ private:
   std::string accepted_; // accepted proposal, until go or its cancellation
   int64_t seatRequest_ = 0; // outstanding OMC0 playerSeat request
   bool ready_ = false, requeue_ = false, opening_ = false;
+  bool retryDiffers_=false, comparing_=false, awaitingRetry_=false;
+  int64_t comparisonId_=0; // snapshot_, live only for the current placement
+  std::string pendingCarrier_;
+  void roomFrame(const std::string& data);
+  void comparisonResult(bool compatible);
+  void mismatch();
+  static constexpr int64_t comparisonLimit=85000; // from go, including confirmation
   int helloTries_ = 0, player_ = -1;
   int64_t accountUntil_ = 0, accountRetry_ = 0;
   int64_t helloAt_ = 0, conn_ = 0, held_ = 0, ticketAt_ = 0, roomAt_ = 0, goAt_ = 0;
@@ -368,13 +396,19 @@ private:
   std::weak_ptr<void> given_;
   mutable std::mutex snapshot_;
   void clearSnapshot(bool newFind); // snapshot_ held
+  // The caller advances requestedFind_ immediately. Only Loop advances runningFind_,
+  // after retiring the previous search. Compare under snapshot_ at publication.
   uint64_t requestedFind_ = 0, runningFind_ = 0;
   bool lobbyTeams_=false; // snapshot_, team commands only
   std::string lobbyStatus_, startError_, roomError_, pairStatus_; // snapshot_
+  bool creatingRoom_=false, roomOpen_=false; // snapshot_: reservation vs admission on the current socket
+  std::string roomLeft_; // snapshot_, the other player's name once Rooms says they chose to leave
+  std::string heldInvite_; // snapshot_, one bounded room Find target
   std::string roomStatus_, openAlias_; // the site-confirmed long and short codes, under snapshot_
   std::string openRoom_; // friendRoom_ in lower case, for the calling thread (snapshot_ held)
   std::string matchedStatus(const char* error = nullptr) const;
-  bool matchedGuestRoom_ = false;
+  std::string matchedRoomIdentity_;
+  std::string matchedAccount_;
   std::shared_ptr<const PoolFind> poolFind_;
   std::string status_ = "{\"phase\":\"idle\",\"text\":\"\",\"queued\":false}", output_;
   int retryAfter_ = 0; // seconds the site asked for, only while its refusal is being shown

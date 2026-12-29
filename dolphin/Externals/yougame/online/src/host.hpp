@@ -1,6 +1,6 @@
 // What a game started on its own hears when no YouGame app is open (with it open, only the net*/direct* requests and
 // matchReceipt normally come here, plus auto searches when the app is signed out): hello, signIn, signOut, playerSeat, matchReceipt, mpTicket and
-// the game-facing site calls (site_calls.cpp), together and the net*/direct* requests, answered as the app's local channel answers them (desktop/src/local-channel.ts).
+// the game-facing site calls (site_calls.cpp), together and the net*/direct* requests, answered as the app's local channel answers them.
 #pragma once
 #include <deque>
 #include <functional>
@@ -40,6 +40,8 @@ public:
   void checkMessages(); // session pump, loop thread
   std::function<bool()> matchActive;
   std::function<int64_t()> playing;  // currently playing match connection, if any
+  std::function<std::vector<Rooms::Seat>()> sets;  // sets being played or still waiting to report
+  std::function<bool()> closing;  // the game is closing this session: no more reads of a slow store
   std::function<void(bool)> newer;  // the site said whether a newer version of this copy is out
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): tickets say so, so production can refuse the seat
   std::function<int64_t()> wallClock;  // Unix seconds, for the guest queue's signatures; empty: this computer's clock
@@ -97,6 +99,7 @@ private:
   } inbox_;
   uint64_t inboxGeneration_ = 0;
   void stopMessages() { ++inboxGeneration_; inbox_ = {}; }
+  bool unreadStoreBlocked() const;
   void unreadMessages(HttpRequest request, SiteDone done, bool poll);
   void stopFeeds();
   void follow(const std::string& call, const json::Value& page, bool poll, int retry);
@@ -106,7 +109,7 @@ private:
   bool checkStore();
   void storeDevice();
   bool retrySave(const std::string& stored);
-  void signedOut();
+  void signedOut(bool chosen = false);
   bool watching_ = false, loaded_ = false;
   std::string damaged_, replaceDamaged_;  // fingerprints only, never sent to the game
   bool unread_ = false;  // the last read of the saved sign-in failed
@@ -114,17 +117,20 @@ private:
   std::string stale_, owner_;
   void watchStore();
   bool save();
+  bool eraseStored();
   void forget();
-  json::Value kept();
+  std::string rejected_;  // fingerprint of a rejected sign-in still on disk
+  json::Value kept(bool forRemoval = false);
   bool adopt();
   void signIn(Answered done, bool replaceDamaged);
-  void startSignIn(Answered done);
+  void startSignIn();
   void poll();
   void signOut(Answered done);
   void signInOver(const char* push);
   bool takeTokens(const std::string& body);
 
-  void client(Ready done);  // the game's sign-in id
+  void client(Ready done, int64_t signInRun = 0);  // the game's sign-in id
+  bool hasAccess() const;
   void token(bool fresh, Ready done);
   void refresh(int waited);
   void spend(int tries);
@@ -194,7 +200,8 @@ private:
     int64_t run = 0;
   };
   Code code_;  // device is empty when no sign-in is running
-  bool starting_ = false, askedName_ = false;
+  Answered starting_;
+  bool askedName_ = false;
   int64_t runs_ = 0;
 };
 }  // namespace ygonline

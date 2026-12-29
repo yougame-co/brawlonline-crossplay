@@ -10,15 +10,12 @@
  * The driver knows no game. A profile's picks, setup, start, hash and match end reach it as the host
  * callbacks below, from one of:
  *  - the game itself (a native port: five small callbacks, examples/toy3.c);
- *  - a profile module in a kit, for a game the kit knows (the Dolphin kit's brawl-pplus@0 reads and
- *    writes Brawl P+'s memory: picks, stage, seeds, start values, game set, pause quit, its hooks);
+ *  - a profile module in a kit that knows the game;
  *  - a profile file the kit reads (docs/PROFILES.md) for a game with no module: pad format, first frame,
  *    hash regions, match-over test, picks and setup regions, start values, hook addresses and roles.
  *    A hook role is code in the kit, shared by every game that uses it ("pad-thread": write the plan's
- *    pads to an address in a format). A game whose hook must change registers in a new way (Brawl's
- *    pacing and stage-file hooks) adds a module to the kit by PR to the open repo. Most games need none.
- * Profile modules that port GPL code (Brawl's, from Orca and Brawl Online) live in the Dolphin kit, which
- * compiles into GPL forks; libomc and this driver stay MIT/Apache.
+ *    pads to an address in a format). A game needing a new hook role can add a module.
+ * Modules using GPL code are separate from this MIT/Apache driver.
  *
  * Additive: until a match starts (plan.active == 0) the driver calls no callback but picks and note,
  * and drives nothing, so a build that never plays OMC runs exactly as it did before.
@@ -119,7 +116,7 @@ typedef struct {
 
 typedef struct {
   uint32_t size;        /* sizeof(omc_drv_config) */
-  const char* profile;  /* the profile's name, "brawl-pplus@0"; the callbacks implement it */
+  const char* profile;  /* the profile's name, "examplegame@0"; the callbacks implement it */
   const char* mode;     /* the game's mode; it wins over OMC_MODE. NULL: the launcher's OMC_MODE (its queue
                            name), else "1v1" when neither sets one */
   const char* build;    /* shown and logged, never compared */
@@ -146,7 +143,7 @@ typedef struct {
   /* Players on this computer (0 = 1). They take the lowest free ports on their side; the launcher's
    * ticket (OMC_SEATS) overrides it. omc_drv_frame takes one pad for each. */
   uint8_t local_players;
-  /* Where the profile's picks say their own seat count: that byte's offset + 1 (brawl-pplus@0: n_ports, byte 2,
+  /* Where the profile's picks say their own seat count: that byte's offset + 1 (examplegame@0: n_ports, byte 2,
    * so 3). Picks then travel bare, exactly as the profile defines them (WIRE.md PROPOSAL, SELECT.md), and a
    * build on the session API reads them as its own. 0: picks travel as [seats u8][the game's picks]. */
   uint8_t picks_seats_at;
@@ -157,7 +154,7 @@ typedef struct {
    * (omc_drv_get_status().peer.mode, and note "connected"), so an older build that offers only "1v1" plays
    * "1v1". NULL: such a match offers `mode` as a ticket's would. `mode` and OMC_MODE may be lists too. */
   const char* code_modes;
-  /* Optional: a short name for a field number `check` returned (brawl-pplus@0: omc_bpp0_refusal), for the
+  /* Optional: a short name for a field number `check` returned (examplegame@0: omc_bpp0_refusal), for the
    * over text "refused:setup (mode <m> refuses its <name>)". NULL: "refuses it". */
   const char* (*refusal)(int field);
   const char* engine_release; /* as in omc_config, independent of build and the gameplay fingerprint */

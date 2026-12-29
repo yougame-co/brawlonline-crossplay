@@ -1,30 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  project(yougame_online LANGUAGES C CXX)
+  project(yougame_online VERSION 0.1.39 LANGUAGES C CXX)
 endif()
 
-set(YGLINK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../desktop/native/link" CACHE PATH "YouGame link sources")
 find_package(Threads REQUIRED)
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
-  set(online_link "${CMAKE_CURRENT_SOURCE_DIR}/vendor/link")
-  set(online_juice "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libjuice")
-else()
-  include(FetchContent)
-  # Match desktop/native/link's verified pins; never run the dependencies' CMake projects.
-  FetchContent_Declare(ygonline_libjuice
-    URL https://github.com/paullouisageneau/libjuice/archive/refs/tags/v1.7.4.tar.gz
-    URL_HASH SHA256=95c088862aa1b88b73d62aa99577135010eb768fcafb252d13aa85a8515ef798
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR yg-fetch-only)
-  FetchContent_MakeAvailable(ygonline_libjuice)
-  set(online_link "${YGLINK_DIR}/src")
-  set(online_juice "${CMAKE_CURRENT_BINARY_DIR}/libjuice-yougame")
-  file(REMOVE_RECURSE "${online_juice}")
-  file(COPY "${ygonline_libjuice_SOURCE_DIR}/src" "${ygonline_libjuice_SOURCE_DIR}/include"
-    "${ygonline_libjuice_SOURCE_DIR}/LICENSE" DESTINATION "${online_juice}")
-  include("${YGLINK_DIR}/patch-libjuice.cmake")
-  yg_patch_libjuice("${online_juice}")
-endif()
+set(online_link "${CMAKE_CURRENT_SOURCE_DIR}/vendor/link")
+set(online_juice "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libjuice")
 
 set(online_juice_sources addr agent base64 conn conn_mux conn_poll conn_thread const_time crc32
   hash hmac ice juice log random server stun tcp timestamp turn udp)
@@ -114,7 +95,7 @@ if(MINGW)
 elseif(UNIX AND NOT APPLE)
   # Hidden visibility leaves the C++ library's own templates exported, where they could mix with the game's.
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/online.map" CONTENT
-    "{ global: yougame_online_host; yougame_online_match; yougame_online_pool; yougame_online_replay_root; yougame_online_archive; yougame_online_archive_vote; yougame_online_staging; yougame_online_pair_key; yougame_online_pair_id; yougame_online_guest_direct; yougame_online_room_command; local: *; };\n")
+    "{ global: yougame_online_host; yougame_online_match; yougame_online_pool; yougame_online_replay_root; yougame_online_archive; yougame_online_archive_vote; yougame_online_staging; yougame_online_pair_key; yougame_online_pair_id; yougame_online_guest_direct; yougame_online_signed_teams; yougame_online_compared; yougame_online_cup_code; yougame_online_room_command; local: *; };\n")
   set_property(TARGET yougame_online APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/online.map")
   target_link_options(yougame_online PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/online.map")
 endif()

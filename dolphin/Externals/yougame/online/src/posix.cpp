@@ -2,6 +2,7 @@
 // library works with whichever libcurl the computer has (7.66 or later).
 #include "win.hpp"
 #include "replays.hpp"
+#include "program_hash.hpp"
 #include <fstream>
 #include <filesystem>
 
@@ -234,6 +235,26 @@ ReplayJournalFile openReplayJournal(const std::string& dir, const std::string& k
     return false;
   };
   return file;
+}
+std::string hashFile(const std::string& path, const Stopped& stopped) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  Sha256 hash;
+  std::vector<char> buffer(1024 * 1024);
+  ssize_t n = 1;
+  while (n && !stopped) {
+    do n = read(fd, buffer.data(), buffer.size()); while (n < 0 && errno == EINTR);
+    if (n < 0) break;
+    hash.add(buffer.data(), size_t(n));
+  }
+  close(fd);
+  if (n) return {};
+  std::string out;
+  for (const char c : hash.finish()) {
+    out += "0123456789abcdef"[uint8_t(c) >> 4];
+    out += "0123456789abcdef"[c & 15];
+  }
+  return out;
 }
 } // namespace ygonline
 
@@ -733,6 +754,7 @@ std::string fileFor(const std::string& name, const char* kind) {
   return in.empty() ? in : in + "/" + sha256(name.data(), name.size()).substr(0, 32) + kind;
 }
 
+#ifndef BO_YOUGAME_CARD
 #if defined(__APPLE__) && !defined(YGONLINE_FILE_SECRETS)
 // The player's keychain: only items of this one service, which only this library makes.
 struct Item {
@@ -812,6 +834,7 @@ bool save(const std::string& name, const std::string& value) {
   return false;
 }
 #endif
+#endif
 
 class PosixPlatform final : public Platform {
 public:
@@ -819,6 +842,7 @@ public:
       : dispatch_(std::make_shared<Dispatch>(loop)), log_(std::move(log)) {}
   ~PosixPlatform() override {
     dispatch_->stop();
+    hashing_.stop();
     if (engine_) yglink::embed::stop(*engine_);
     // A game may end right after this: what is on its way (leaving a room) gets a moment to go out.
     const auto until = Clock::now() + std::chrono::milliseconds(500);
@@ -868,9 +892,11 @@ public:
     std::string out(bytes, '\0');
     return yglink::random_bytes(out.data(), bytes) ? out : "";
   }
+#ifndef BO_YOUGAME_CARD
   std::string loadSecret(const std::string& name) override { return load(name, unread_); }
   bool secretUnread() const override { return unread_; }
   bool saveSecret(const std::string& name, const std::string& value) override { return save(name, value); }
+#endif
   std::shared_ptr<void> lock(const std::string& name) override {
     const std::string path = fileFor(name, ".lock");
     const int fd = path.empty() ? -1 : open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -907,12 +933,13 @@ public:
     return root.empty() ? ReplayJournalFile{} : openReplayJournal(root + "/.yougame-online", key);
   }
   void hashProgram(std::function<void(std::string)> done) override {
-    start([dispatch = dispatch_, done = std::move(done)] {
-      dispatch->post([done, sha = programHash()] { done(sha); });
+    hashing_.run([dispatch = dispatch_, done = std::move(done)](const Stopped& stopped) {
+      const std::string sha = programHash(stopped);
+      if (!stopped) dispatch->post([done, sha] { done(sha); });
     });
   }
-  std::string programSha256() override { return programHash(); }
-  static std::string programHash() {
+  std::string programSha256() override { return programHash(Stopped{false}); }
+  static std::string programHash(const Stopped& stopped) {
 #ifdef __APPLE__
     char path[4096];
     uint32_t length = sizeof path;
@@ -920,15 +947,7 @@ public:
 #else
     const char* path = "/proc/self/exe";
 #endif
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return {};
-    struct stat st{};
-    void* bytes = fstat(fd, &st) == 0 && st.st_size > 0 ? mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-    close(fd);
-    if (bytes == MAP_FAILED) return {};
-    const std::string out = sha256(bytes, size_t(st.st_size));
-    munmap(bytes, size_t(st.st_size));
-    return out;
+    return hashFile(path, stopped);
   }
   bool startLinks(Handles* game, Handles* engine, std::function<void(std::string)> line) override {
     if (engine_) yglink::embed::stop(*engine_);
@@ -951,10 +970,13 @@ public:
   }
 private:
   std::shared_ptr<Dispatch> dispatch_;
+  OwnThreads hashing_;
   std::function<void(const std::string&)> log_;
   std::shared_ptr<yglink::embed::Engine> engine_;
   std::vector<std::weak_ptr<Socket>> sockets_;
+#ifndef BO_YOUGAME_CARD
   bool unread_ = false;
+#endif
 };
 }  // namespace
 

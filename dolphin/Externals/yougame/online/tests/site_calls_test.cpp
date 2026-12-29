@@ -440,6 +440,46 @@ void unreadFeed() {
   tick(62000);
   assert(checks(launcher) == 5 && launcher.events.size() == 1);
 
+  // A launcher can resume its watch without the player pressing anything.
+  // Neither that nor a scheduled poll may retry a refused sign-in read.
+  Run denied;
+  denied.site.replies[path] = page(0, 0);
+  assert(denied.ask("messagesUnread").flag("ok") == true);
+  denied.site.unread = true;
+  denied.ask("hello");
+  const int reads = denied.site.reads;
+  denied.site.expire = true;
+  denied.loop.pass(62000);
+  denied.host.checkMessages(); // still usable until the site replies 401
+  assert(checks(denied) == 2 && denied.site.reads == reads);
+  denied.loop.pass(125000);
+  denied.ask("messagesUnread", R"({"watch":false})");
+  assert(denied.ask("messagesUnread", R"({"watch":true})").str("code") == "busy");
+  for (int i = 0; i < 10; ++i) {
+    denied.loop.pass(62000);
+    denied.host.checkMessages();
+  }
+  assert(denied.site.reads == reads && checks(denied) == 2 && denied.site.refreshes == 1);
+  denied.site.unread = false;
+  denied.ask("hello"); // foreground retry
+  denied.host.checkMessages();
+  assert(denied.site.refreshes == 2 && checks(denied) == 3 && denied.events.empty());
+
+  // A first watch blocked before any snapshot is still due after a player retry.
+  Run first;
+  first.site.replies[path] = page(1, 1);
+  first.site.unread = true;
+  first.ask("hello");
+  const int firstReads = first.site.reads;
+  first.loop.pass(62000);
+  assert(first.ask("messagesUnread").str("code") == "busy");
+  first.host.checkMessages();
+  assert(first.site.reads == firstReads && checks(first) == 0);
+  first.site.unread = false;
+  first.ask("hello");
+  first.host.checkMessages();
+  assert(checks(first) == 1 && first.events.empty());
+
   Run loading;
   loading.host.matchActive = [&] { return playing; };
   loading.site.replies[path] = page(1, 1);

@@ -421,8 +421,9 @@ namespace NetMenu {
             if (!menuPtr((u32)obj)) continue;
             u8* tex = Labels::boundTexture(*(u8**)(obj + 8), BUTTONS[i].tex);
             const s16* b = BUTTONS[i].box;
-            const char* text = g_anyonePage ? ANYONE_TEXT[i] : BUTTONS[i].text;
-            if (!g_anyonePage && i == 1) text = OnlineMenu::appSinglesOnly() ? "CUP\nMATCH" : "DIRECT\n/ CUP";
+            const char* text = !g_anyonePage ? BUTTONS[i].text : ANYONE_TEXT[i && OnlineMenu::youGameOnly() ? i - 1 : i];
+            if (!g_anyonePage && i == 1 && OnlineMenu::cupCodes())
+                text = OnlineMenu::appSinglesOnly() ? "CUP\nMATCH" : "DIRECT\n/ CUP";
             // Black letters on a white rim whatever the label's format: P+'s are RGB5A3, vanilla
             // Brawl's (vBrawl's menus: "Basic Brawl") IA4 with black letters.
             if (tex && Labels::render(tex, text, b[0], b[1], b[2], b[3], 2, true)) drawn++;
@@ -462,6 +463,38 @@ namespace NetMenu {
         ((DescFn)(*(u32*)(*(u32*)(panel + 0x3C) + 0x64)))(panel, 0x32 + b, 1, 0);
     }
 
+    // A YouGame-only build (OnlineMenu::youGameOnly): WITH ANYONE keeps Brawl's two-button layout
+    // (anyone_menu.cpp hkFlag), without its first button: UNRANKED on BASIC VERSUS's button and
+    // RANKED on TEAM BATTLE's, where the build has it. WITH FRIENDS is the game's own three buttons.
+    static bool onePlate() { return OnlineMenu::youGameOnly() && g_anyonePage && !OnlineMenu::youGameRanked(); }
+
+    // Button `i` leaves the scene, as the page's own exit takes each one out (text+0x2EC8C: this+0x654,
+    // vtable +0x3C, with its +0xE4 and the button's +0x10). The exit does it again, as it always does for
+    // the first button of the two-button layout, which was never put in.
+    static void takeOut(u8* page, int i)
+    {
+        u8* root = *(u8**)(page + 0x654);
+        u8* menu = *(u8**)(page + 0x64C);
+        u8* obj = menuPtr((u32)menu) ? *(u8**)(menu + BUTTONS[i].obj) : NULL;
+        if (!menuPtr((u32)root) || !menuPtr((u32)obj)) return;
+        typedef void (*RemoveFn)(u8*, u32, u32);
+        ((RemoveFn)(*(u32*)(*(u32*)root + 0x3C)))(root, *(u32*)(root + 0xE4), *(u32*)(obj + 0x10));
+    }
+
+    // The page's cursor move (vtable +0x20, sora_menu_rule text+0x15D0; not 0: it moved). With one
+    // button there is nowhere to go: no move, no sound. The vtable is the menu module's data, new
+    // each time it loads, and only this page uses it.
+    typedef int (*MoveFn)(u8*, u32);
+    static MoveFn s_origMove = NULL;
+    static int moveCursor(u8* page, u32 input) { return onePlate() ? 0 : s_origMove(page, input); }
+    static void hookMove(u8* page)
+    {
+        u32* vtable = *(u32**)(page + 0x668);
+        if (!menuPtr((u32)vtable) || vtable[8] == (u32)moveCursor) return;
+        s_origMove = (MoveFn)vtable[8];
+        vtable[8] = (u32)moveCursor;
+    }
+
     static int anybodyEnter(void* proc, void* a, void* b)
     {
         if (PPOM::g_block.debug.cfg & PPOM::CFG_WIFI_HOOKS) {
@@ -478,6 +511,13 @@ namespace NetMenu {
             if (menuPtr((u32)menu)) pillTextures(*(u8**)(menu + 0x33C));
             placePill((u8*)proc);
             drawButtonLabels((u8*)proc);
+            if (OnlineMenu::youGameOnly() && g_anyonePage) {
+                if (onePlate()) {
+                    takeOut((u8*)proc, 2);
+                    hookMove((u8*)proc);
+                }
+                s_returnButton = !onePlate() && s_returnButton == 1 ? 2 : 1;
+            }
             // Back from a room's CSS: its button (the game puts the cursor on BASIC VERSUS, the
             // decision every button of ours leaves with).
             if (s_returnButton >= 0 && s_returnButton != *(u16*)((u8*)proc + 0x42)) highlightButton((u8*)proc, s_returnButton);
@@ -519,7 +559,8 @@ namespace NetMenu {
         if ((PPOM::g_block.debug.cfg & PPOM::CFG_WIFI_HOOKS) && g_anyonePage) {
             // WITH ANYONE's: Unranked, Ranked, the 2V2 CSS; all the Wi-Fi CSS (decision 0x1E).
             u32 stubFrame = *(u32*)__builtin_frame_address(0);
-            if (decision == 0x1D) onlineMenuEntered(PPOM::MODE_UNRANKED);
+            if (OnlineMenu::youGameOnly()) onlineMenuEntered(decision == 0x1F ? PPOM::MODE_RANKED : PPOM::MODE_UNRANKED);
+            else if (decision == 0x1D) onlineMenuEntered(PPOM::MODE_UNRANKED);
             else if (decision == 0x1E) onlineMenuEntered(PPOM::MODE_RANKED);
             else OnlineMenu::enterTwos();
             *(u32*)(stubFrame + 0x10) = 0x1E;
@@ -583,7 +624,7 @@ namespace NetMenu {
         // Without a BO account the middle button opens only the cup keypad.
         const u16 cursor = *(u16*)(page + 0x42);
         if ((PPOM::g_block.debug.cfg & PPOM::CFG_WIFI_HOOKS) && OnlineMenu::appSinglesOnly() &&
-            (g_anyonePage ? cursor == 2 : cursor != 1))
+            !OnlineMenu::youGameOnly() && (g_anyonePage ? cursor == 2 : cursor != 1))
             OnlineMenu::blockLockedMode();
         int r = s_origAnybodyUpdate(page);
         // The pill's ScnMdl fills its texture copies from the model after the page has opened:

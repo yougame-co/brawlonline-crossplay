@@ -81,6 +81,8 @@ namespace CodeEntry {
     const int CODE_CHARS = 8;           // Slippi: CONNECT_CODE_LENGTH 8, '#' included
     const int CUP_CHARS = PPOM::CUP_CODE_LEN - 1;   // Direct: a tournament match code's letters
 
+    static bool takesCup() { return OnlineMenu::cupCodes() && OnlineMenu::currentMode() == PPOM::MODE_DIRECT; }
+
     static char s_buf[64];              // the keypad's text (UTF-8 full-width, 12 x 3 bytes + NUL)
     static char s_out[64];              // what the game would copy to the name tag
     static bool s_active = false;
@@ -175,10 +177,11 @@ namespace CodeEntry {
         if (page == PAGE_ALPHA) {
             if (key == 10 || key == 11) return false;   // !?&%$ and .,/~
             if (key == KEY_HASH) return !OnlineMenu::appSinglesOnly() && !c.hash &&
-                c.letters >= MIN_LETTERS && c.letters <= MAX_LETTERS && c.len < CODE_CHARS;
+                c.letters >= (OnlineMenu::youGameOnly() && OnlineMenu::currentMode() == PPOM::MODE_DIRECT ?
+                              1 : MIN_LETTERS) && c.letters <= MAX_LETTERS && c.len < CODE_CHARS;
             if (cycles) return true;
             // Direct takes a tournament match code too. YouGame judges its length.
-            const int max = OnlineMenu::currentMode() == PPOM::MODE_DIRECT ? CUP_CHARS : MAX_LETTERS;
+            const int max = takesCup() ? CUP_CHARS : MAX_LETTERS;
             return !c.hash && c.letters < max;
         }
         if (page == PAGE_DIGITS) {
@@ -756,7 +759,7 @@ namespace CodeEntry {
         patchLabels(helper);
         s_lastKey = -1;
         ((KeypadOpenFn)(NAME_TEXT + 0x5A8))(helper, NULL, s_buf, s_room ? roomChars() :
-            OnlineMenu::currentMode() == PPOM::MODE_DIRECT ? CUP_CHARS : CODE_CHARS);
+            takesCup() ? CUP_CHARS : CODE_CHARS);
         // The text field is sized for Brawl's 5-character names: let the font narrow to fit.
         MuMsg* msg = *(MuMsg**)(helper + 0x64);
         if (msg) msg->setFontWidthModeAuto(*(u32*)(helper + 0x70));

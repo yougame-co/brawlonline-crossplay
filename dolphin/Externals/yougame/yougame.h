@@ -312,10 +312,21 @@ long long yg_invites_accept(const char *invite, yg_callback cb, void *user);
 long long yg_invites_decline(const char *invite, yg_callback cb, void *user);
 long long yg_together_invite(const char *username, yg_callback cb, void *user);
 long long yg_together_join(const char *username, yg_callback cb, void *user);
-/* Call only when the player explicitly presses Add for this username. This approves the request. */
+/* Deprecated since 0.1.35. When rebuilt with this header, these calls omit approval.
+ * Standalone games receive not_approved. The app can still ask the player.
+ * Use the matching _with_approval call with approved=1 only on the player's press. */
+#if defined(_MSC_VER)
+#define YG__FRIEND_DEPRECATED(message) __declspec(deprecated(message))
+#elif defined(__clang__) || defined(__GNUC__)
+#define YG__FRIEND_DEPRECATED(message) __attribute__((deprecated(message)))
+#else
+#define YG__FRIEND_DEPRECATED(message)
+#endif
+YG__FRIEND_DEPRECATED("Use yg_friends_add_with_approval after the player presses Add")
 long long yg_friends_add(const char *username, yg_callback cb, void *user);
-/* Call only when the player explicitly presses Accept for this username. This approves the request. */
+YG__FRIEND_DEPRECATED("Use yg_friends_accept_with_approval after the player presses Accept")
 long long yg_friends_accept(const char *username, yg_callback cb, void *user);
+#undef YG__FRIEND_DEPRECATED
 /* Decline this username's request. */
 long long yg_friends_decline(const char *username, yg_callback cb, void *user);
 /* Withdraw the request sent to this username. */
@@ -608,7 +619,7 @@ long yg_feedback_page_url(const char *site, const char *slug, int kind, char *ou
  * gone - The lobby ended. Start another.
  * not_tester - Invite the player to test the game first.
  * test_build - Open the current build on YouGame.
- * orca_channel - Both players need the same Dolphin channel.
+ * orca_channel - Both players need the same release channel.
  * agent_wall - Choose another player.
  * sign_in_again - Sign in again to allow private messages.
  * empty_message - Write a message first.
@@ -621,6 +632,11 @@ long yg_feedback_page_url(const char *site, const char *slug, int kind, char *ou
  * To remove a friend, offer this YouGame page. This function opens nothing. */
 const char *yg_friends_page_url(void);
 
+/* Pass approved=1 only when the player explicitly pressed Add or Accept for this username.
+ * The game reports the press. The library cannot verify input. Any other value sends false. */
+long long yg_friends_add_with_approval(const char *username, int approved, yg_callback cb, void *user);
+long long yg_friends_accept_with_approval(const char *username, int approved, yg_callback cb, void *user);
+
 /* Only call when the player explicitly presses Invite for this username. NULL mode selects
  * the default, NULL room requests a new lobby. Returns {room,to}. Keep room out of logs and URLs. */
 long long yg_invites_send(const char *username, const char *mode, const char *room, yg_callback cb, void *user);
@@ -630,7 +646,9 @@ long long yg_invites_send(const char *username, const char *mode, const char *ro
  * of the same shape with type "messagesUnread". No message text. The first page is silent.
  * New messages can take about a minute to appear. Checks pause from match loading through
  * match end and back off after errors. Repeated calls share the last answer until the next check.
- * Sign-out, app takeover, shutdown or sign_in_again ends checks. Sign in again for missing consent. */
+ * Starting or resuming checks cannot reopen a refused sign-in store. On a player retry,
+ * refresh the account with hello first. Sign-out, app takeover, shutdown or sign_in_again ends checks.
+ * Sign in again for missing consent. */
 long long yg_messages_unread(yg_callback cb, void *user);
 /* Returns {messages:[{id,from,text,at}],older} oldest first, up to 50 at a time.
  * NULL before gets the latest page. Pass older as before for the next page, or stop at null.
@@ -714,7 +732,7 @@ extern "C" {
 #endif
 
 /* ---------------------------------------------------------------------------------------------
- * Limits, from the app's bridge and local channel (desktop/src bridge.ts, local-channel.ts). */
+ * Limits, from the app's bridge and local channel. */
 
 #define YG__STDIO_LINE_MAX ((size_t)48 * 1024 * 1024) /* bridge.ts STDIO_LINE_LIMIT, both ways */
 #define YG__LOCAL_LINE_MAX ((size_t)200 * 1024)        /* contract section 3: full escaped 32 KiB world message plus framing */
@@ -737,7 +755,7 @@ extern "C" {
 #define YG__RELOOK_SLOW 30.0
 /* Set by the looking thread once it has logged a channel that is not this user's. */
 static int yg__said_foreign = 0;
-/* Player pending (contract section 4; desktop/src/local-channel.ts "PLAYER PENDING"): after a hello
+/* Player pending (contract section 4; local channel): after a hello
  * answered playerPending, hello is asked again about 2 s and about 6 s later, unless the player came
  * first (in an answer or the playerArrived push). */
 #define YG__PLAYER_RETRY_1 2.0
@@ -760,7 +778,7 @@ static int yg__said_foreign = 0;
 #define YG__FINDS_APP 0
 #define YG__DEV_SITE "http://127.0.0.1:3221"
 #else
-#define YG__FINDS_APP 1
+#define YG__FINDS_APP (!yg__g.fresh_agent)
 #endif
 
 #ifdef YOUGAME_TESTING
@@ -1618,8 +1636,7 @@ static int yg__normalize_site(const char *site, char *out, size_t out_size) {
 }
 
 /* yg_set_feedback_match's values, checked ("": left out). The names, their order, the rules and the
- * encoding are mini/src/feedback.ts MATCH_FIELDS's too: both build the same address, and the mini app
- * refuses any other (mini/tests/feedback-link.test.cjs compares the two). */
+ * encoding must agree with the feedback form, which refuses any other address. */
 #define YG__MATCH_FIELDS 6
 #define YG__MATCH_TEXT_MAX 64
 #define YG__MATCH_CLIENT_MAX 32
@@ -1878,7 +1895,7 @@ static struct {
   /* the game's thread only */
   yg__call *calls; /* in id order */
   long long next_id, local_gen;
-  int local_state, standalone_host, hello_sent, hello_done, ready, closed, quit_requested, name_shared, feedback_unsupported;
+  int fresh_agent, local_state, standalone_host, hello_sent, hello_done, ready, closed, quit_requested, name_shared, feedback_unsupported;
   double last_probe_at;
   /* Looking again on its own (YG__RELOOK_EVERY) after a look found no app channel or the app ended a
    * connection, until relook_until. */
@@ -3570,7 +3587,7 @@ static int yg__take_hello(yg__span a) {
   if (yg__get(a, "nameShared", &v) && (yg__kind(v) == 't' || yg__kind(v) == 'f'))
     yg__g.name_shared = yg__kind(v) == 't';
   {
-    /* An app that takes longer lines says so (desktop/src/local-channel.ts sendHello `lineMax`). */
+    /* An app that takes longer lines says so (`lineMax`). */
     double line_max;
     if (yg__get(a, "lineMax", &v) && yg__num(v, &line_max) && line_max >= (double)YG__LOCAL_LINE_OLD)
       yg__g.local_line_max = line_max >= (double)YG__LOCAL_LINE_MAX ? YG__LOCAL_LINE_MAX : (size_t)line_max;
@@ -4273,6 +4290,16 @@ static void yg__copy_trimmed(char *out, size_t size, const char *s) {
   out[n] = 0;
 }
 
+/* Only an explicit test seat may opt out of both discovery and launcher handoff.
+ * A stdio channel cannot tell us whether the launching account is a test account. */
+static int yg__fresh_agent(void) {
+  const char *test = getenv("YOUGAME_AGENT_TEST");
+  const char *fresh;
+  if (!test || strcmp(test, "1")) return 0;
+  fresh = getenv("YOUGAME_AGENT_FRESH");
+  return fresh && !strcmp(fresh, "1");
+}
+
 int yg_init(const yg_config *config) {
   const char *stdio_env, *bridge, *token;
   char raw_slug[200];
@@ -4327,9 +4354,10 @@ int yg_init(const yg_config *config) {
   /* The app's environment (desktop native.ts): YOUGAME_STDIO=1 on every Windows build and on a Mac
    * or Linux build with yougame-native.json, else the loopback bridge (README). Neither set: the player started the game on their own, and the local
    * channel to an open YouGame app is tried (contract section 1). Either set: it never is. */
-  stdio_env = getenv("YOUGAME_STDIO");
-  bridge = getenv("YOUGAME_BRIDGE");
-  token = getenv("YOUGAME_TOKEN");
+  yg__g.fresh_agent = yg__fresh_agent();
+  stdio_env = yg__g.fresh_agent ? NULL : getenv("YOUGAME_STDIO");
+  bridge = yg__g.fresh_agent ? NULL : getenv("YOUGAME_BRIDGE");
+  token = yg__g.fresh_agent ? NULL : getenv("YOUGAME_TOKEN");
   yg__g.started_by_app = (stdio_env && *stdio_env) || (bridge && *bridge);
   if (stdio_env && !strcmp(stdio_env, "1")) {
     yg__g.transport = YG_TRANSPORT_STDIO;
@@ -4347,6 +4375,7 @@ int yg_init(const yg_config *config) {
   /* Logged from the first yg_update, like every other line: config.log only ever runs there. */
   yg__post(YG__EV_LOG, 0, YG_LOG_INFO, NULL,
            yg__g.transport == YG_TRANSPORT_STDIO   ? "YouGame: stdio"
+           : yg__g.fresh_agent                     ? "YouGame: fresh test seat without the app"
            : yg__g.transport == YG_TRANSPORT_LOCAL ? "YouGame: started alone: looking for the YouGame app's local channel"
                                                     : "YouGame: not started by YouGame: calls answer \"not available\"");
   yg__lock();
@@ -4697,32 +4726,32 @@ long long yg_together_join(const char *username, yg_callback cb, void *user) {
 
 long long yg_friends_list(yg_callback cb, void *user) { return yg__simple("friendsList", cb, user); }
 
-static long long yg__friend_action(const char *action, const char *username, yg_callback cb, void *user) {
+static long long yg__friend_action(const char *action, const char *username, int approved, yg_callback cb, void *user) {
   yg__buf extra = {NULL, 0, 0, 0};
   yg__text_field(&extra, "action", action);
   yg__text_field(&extra, "username", username);
-  if (!strcmp(action, "add") || !strcmp(action, "accept")) yg__buf_puts(&extra, ",\"approved\":true");
+  if (approved >= 0) yg__buf_puts(&extra, approved ? ",\"approved\":true" : ",\"approved\":false");
   return yg__send_fields("friendAction", &extra, YG__TIMEOUT, cb, user);
 }
 
 long long yg_friends_add(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("add", username, cb, user);
+  return yg__friend_action("add", username, -1, cb, user);
 }
 
 long long yg_friends_accept(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("accept", username, cb, user);
+  return yg__friend_action("accept", username, -1, cb, user);
 }
 
 long long yg_friends_decline(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("decline", username, cb, user);
+  return yg__friend_action("decline", username, -1, cb, user);
 }
 
 long long yg_friends_cancel(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("cancel", username, cb, user);
+  return yg__friend_action("cancel", username, -1, cb, user);
 }
 
 long long yg_friends_remove(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("remove", username, cb, user);
+  return yg__friend_action("remove", username, -1, cb, user);
 }
 
 long long yg_get_rank(const char *mode, int history, yg_callback cb, void *user) {
@@ -5057,7 +5086,7 @@ static int yg__disc_flush(void) {
   return 1;
 }
 
-/* desktop/src/disc-hints.ts discPathOk: absolute, no control characters, no UNC or device path. */
+/* Disc paths must be absolute, no control characters, no UNC or device path. */
 static int yg__disc_path_ok(const char *p) {
   size_t i, n;
   if (!p) return 0;
@@ -5424,6 +5453,14 @@ long yg_json_raw(const char *json, const char *path, char *out, size_t out_size)
     out[v.n] = 0;
   }
   return (long)v.n;
+}
+
+long long yg_friends_add_with_approval(const char *username, int approved, yg_callback cb, void *user) {
+  return yg__friend_action("add", username, approved == 1, cb, user);
+}
+
+long long yg_friends_accept_with_approval(const char *username, int approved, yg_callback cb, void *user) {
+  return yg__friend_action("accept", username, approved == 1, cb, user);
 }
 
 const char *yg_friends_page_url(void) {

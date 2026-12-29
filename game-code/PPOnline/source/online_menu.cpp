@@ -15,12 +15,12 @@
 
 #include "variant.h"
 #include "online.h"
-#include "all_star.h"
 #include "build.h"
 #include "button_art.h"
 #include "online_menu.h"
 #include "cup_leave.h"
 #include "training_room.h"
+#include "pick_clock.h"
 #include "ppom.h"
 #include "netmenu.h"
 #include "room_play.h"
@@ -95,6 +95,11 @@ namespace OnlineMenu {
         int mode;               // PPOM::Mode, or -1 when not in the online flow
         int phase;
         char code[PPOM::CUP_CODE_LEN];      // Direct/Teams: the code searched for
+        bool directQuestion, directFresh, directRelease;
+        u8 directChoice;    // no preselection
+        u16 directId[4];
+        u32 directButtons;
+        int directStick;
         bool cup;                           // Direct keypad, private tournament search
         char cupLine[128];                   // safe waiting text, score or decision
         u32 cupNoticeFrames;
@@ -111,6 +116,7 @@ namespace OnlineMenu {
         char error[128];
         char ownCode[PPOM::CODE_LEN + 1];   // this player's connect code (GET_ONLINE_STATUS)
         char ownName[RoomCss::NAME_SIZE];   // and display name (UTF-8, u16Name)
+        char appDirectCode[PPOM::CODE_LEN + 1];
         int appState;                       // GET_ONLINE_STATUS state (-1 = no answer yet)
         u32 statusFrames;                   // frames since the menus last asked for it
         bool ownShown;                      // the own-code window is attached on this CSS
@@ -197,6 +203,7 @@ namespace OnlineMenu {
         u32 roomPollFrames;
         u8 roomPhase;                       // RoomStatus.phase of the last answer
         bool roomError;
+        bool roomEnded;   // the other player left: a plain line, and START works as after an error
         char roomText[128];                 // the status line Dolphin gave (UTF-8)
         u8 roomTaken;                       // SLOT_TAKEN bits seen (sounds)
         bool roomSeen;                      // roomTaken is from this room's view
@@ -744,7 +751,6 @@ namespace OnlineMenu {
                 e.costume = a[3 * n + 2];
                 e.css = b[2 * n];
             }
-            AllStar::stockEntry(e);
         }
         if (n == 0) {
             // (P+'s entry has the costume's file, which the match loads: the costume number is
@@ -2029,15 +2035,55 @@ namespace OnlineMenu {
         return true;
     }
 
+    // The time to pick against another game is nearly over: the menu picks for the player
+    // (pick_clock.h). Not where steps with their own times decide (Ranked, a room's set, 2v2), and
+    // not in a tournament match, which is rejoined after a missed pick. A connected room is always a
+    // stepSession(), but only a set's step is active: a room's plain game has the clock.
+    static bool stepSession();
+    static bool pickClock()
+    {
+        return s.mode != PPOM::MODE_TWOS && s.mode != PPOM::MODE_RANKED && !s.cup &&
+               !(stepSession() && s.step.active);
+    }
+    static bool fighterDue()
+    {
+        const PPOM::Local& lo = PPOM::g_block.local;
+        return pickClock() && PickClock::fighterDue(lo.readySeconds, lo.readyPorts, lo.localPort);
+    }
+    static bool stageDue()
+    {
+        const PPOM::Local& lo = PPOM::g_block.local;
+        return pickClock() && PickClock::stageDue(lo.readySeconds, lo.readyPorts, lo.localPort);
+    }
+    static u16 drawnStage()
+    {
+        const int kind = StageLegal::randomKind();
+        return kind ? (u16)kind : PPOM::STAGE_PENDING;
+    }
+    bool stageTimeUp() { return g_onlinePickStage && stageDue(); }
+
     const char* readyStageText()
     {
         static char line[128];
         return readyCountdown(line) ? line : "";
     }
 
+    static const char* searchPrompt()
+    {
+        if (s.mode == PPOM::MODE_TWOS) return "2v2: Press START to search";
+        if (s.mode == PPOM::MODE_RANKED) return "Ranked: Press START to search";
+        return "Unranked: Press START to search";
+    }
+
     static void updateStatus()
     {
         char buf[128];
+        if (s.directQuestion) {
+            setStatus(!s.directChoice ? "Which code did you get?\xE2\x80\xA8" "< YouGame   Brawl Online >" :
+                s.directChoice == 1 ? "YouGame code\xE2\x80\xA8" "A Confirm   B Cancel" :
+                                      "Brawl Online code\xE2\x80\xA8" "A Confirm   B Cancel", false);
+            return;
+        }
         if (s.cupNoticeFrames && s.phase == PH_IDLE) {
             // It stays over the code box for the next match, and its time runs without the box.
             if (!CodeEntry::active()) --s.cupNoticeFrames;
@@ -2078,10 +2124,12 @@ namespace OnlineMenu {
                 // A search's match held here (a launcher search's, or one found in another game and
                 // switched to): the search is on, START takes this character to it (board card,
                 // 2026-12-08; docs/design/game-switch.md §4.3).
-                setStatus("Searching... Press START", false);
+                setStatus(usesCode() ? "Searching... Press START" :
+                          s.mode == PPOM::MODE_TWOS ? "2v2: Press START" :
+                          s.mode == PPOM::MODE_RANKED ? "Ranked: Press START" : "Unranked: Press START", false);
             } else {
-                setStatus(!usesCode() ? "Press START to search" :
-                          s.mode == PPOM::MODE_DIRECT && PPOM::g_block.local.codeReady ? "Press START to join your match" :
+                setStatus(!usesCode() ? searchPrompt() :
+                          s.mode == PPOM::MODE_DIRECT && PPOM::g_block.local.cupCodes == 2 ? "Press START to join your match" :
                           "Press START to enter code", false);
             }
             return;
@@ -2089,6 +2137,8 @@ namespace OnlineMenu {
             if (s.mode == PPOM::MODE_TWOS) twosSearchStatus(buf);
             else if (s.mode == PPOM::MODE_RANKED && s.pingNoticeFrames && s.pingNotice[0])
                 sprintf(buf, "%s - Searching...", s.pingNotice);
+            else if (!usesCode() && !TrainingRoom::running())
+                strcpy(buf, s.mode == PPOM::MODE_RANKED ? "Searching Ranked..." : "Searching Unranked...");
             else sprintf(buf, "Searching for %s", usesCode() && s.code[0] ? s.code : "opponent");
             setStatus(buf, false);
             return;
@@ -2388,12 +2438,12 @@ namespace OnlineMenu {
         return queueCss() && s.gamesCount > 1 && !searchMatched() && !CodeEntry::active();
     }
     static int roomVisibility(const PPOM::Session& se);
-    // In an invite-only room (rooms.md §1.5): the top window shows nothing.
-    static bool inInviteOnlyRoom()
+    // Invite only or awaiting YouGame's welcome. Clear the previous label too.
+    static bool hideRoomCode()
     {
         const PPOM::Session& se = PPOM::g_block.session;
         return roomCss() && (se.roomFlags & PPOM::RF_IN) && PPOM::g_block.local.room == PPOM::RP_IN &&
-               roomVisibility(se) == 3;
+               (roomVisibility(se) == 3 || !se.roomCode[0]);
     }
     static const char* ownText()
     {
@@ -2402,7 +2452,7 @@ namespace OnlineMenu {
             // (rooms.md #5, #17). An invite-only room (rooms.md §1.5): nothing, its code lets nobody
             // in. Not in a room: the player's own connect code, as Direct.
             const PPOM::Session& se = PPOM::g_block.session;
-            if (inInviteOnlyRoom()) return "";
+            if (hideRoomCode()) return "";
             if ((se.roomFlags & PPOM::RF_IN) && PPOM::g_block.local.room == PPOM::RP_IN) {
                 int n = 0;
                 for (int i = 0; i < 4; i++) {
@@ -2418,6 +2468,7 @@ namespace OnlineMenu {
         }
         if (s.cup || s.cupNoticeFrames || (appSinglesOnly() && s.mode == PPOM::MODE_DIRECT))
             return "CUP";
+        if (s.mode == PPOM::MODE_DIRECT && s.appDirectCode[0]) return s.appDirectCode;
         if (usesCode()) return s.ownCode;
         // A search of several games: no one rating (each game has its own), the mode instead
         // (docs/design/game-switch.md §4.1; WAITING / ROOM, then RANKED / QUEUE, until board
@@ -2516,8 +2567,8 @@ namespace OnlineMenu {
         const char* text = (RoomBar::on() && ownTextNow[0]) || badgeWanted(ownTextNow) ? " " : ownTextNow;
         if (!s.cssMsg) return;
         if (!text[0]) {
-            // The room became invite only: its code goes (other empty texts keep what is shown).
-            if (s.ownShown && s.ownPrinted[0] && inInviteOnlyRoom()) {
+            // Clear a withdrawn code. Other empty texts keep what is shown.
+            if (s.ownShown && s.ownPrinted[0] && hideRoomCode()) {
                 s.cssMsg->printf(OWN_WINDOW, "%s", " ");
                 s.ownPrinted[0] = 0;
             }
@@ -2603,14 +2654,19 @@ namespace OnlineMenu {
             ws->x1 = place[0];
             ws->x2 = roomCss() && roomIn() ? place[2] : place[1];
             int fit = roomCss() && roomIn() ? (int)place[3] : STATUS_FIT;
-            layout = layoutStatus(s.status, text, fit);
+            // Keep the mode and START together even before the font metrics are ready.
+            bool prompt = strcmp(s.status, searchPrompt()) == 0;
+            if (prompt) {
+                strcpy(text, s.status);
+                layout = LAYOUT_ONE_SMALL;
+            } else layout = layoutStatus(s.status, text, fit);
             bool two = layout == LAYOUT_TWO;
             // one small line: as large as fits (at least WRAP_SCALE: a single long word, or
             // ONE_LINE_MIN)
             int total = statusWidths(s.status, (int)strlen(s.status), NULL);
             float small = total > 0 ? (float)fit / (float)total : WRAP_SCALE;
             if (small > 1.0f) small = 1.0f;
-            if (small < WRAP_SCALE) small = WRAP_SCALE;
+            if (!prompt && small < WRAP_SCALE) small = WRAP_SCALE;
             ws->scaleX = ws->scaleY = layout == LAYOUT_ONE ? 1.0f : layout == LAYOUT_ONE_SMALL ? small : WRAP_SCALE;
             ws->lineSpace = two ? WRAP_LINE_SPACE : s.windowLineSpace;
             ws->y1 = two ? WRAP_Y : s.windowY1;
@@ -2991,8 +3047,10 @@ namespace OnlineMenu {
         codeMenuOff();
         runbackOff();
         s.mode = mode;
+        s.appDirectCode[0] = 0;
         s.phase = PH_IDLE;
         s.pingUp = s.pingRequeue = false;
+        s.directQuestion = s.directRelease = false;
         s.paired = false;
         s.pingNotice[0] = 0;
         s.pingNoticeFrames = 0;
@@ -3025,6 +3083,7 @@ namespace OnlineMenu {
         s.roomPollPending = false;
         s.roomPhase = PPOM::RP_NONE;
         s.roomError = false;
+        s.roomEnded = false;
         s.roomText[0] = 0;
         s.roomSeen = false;
         s.roomReload = false;
@@ -3066,6 +3125,7 @@ namespace OnlineMenu {
         undoRestore();   // the offline CSSs start as without the remembered pick (PR #79)
         s.roomEntry = ROOM_ENTRY_NONE;
         s.mode = -1;
+        s.appDirectCode[0] = 0;
         s.codePreset = false;
         s.playback = false;
         s.playbackPending = false;
@@ -3150,7 +3210,7 @@ namespace OnlineMenu {
     {
         bool hasHash = false;
         for (int i = 0; s.code[i]; ++i) if (s.code[i] == '#') hasHash = true;
-        s.cup = s.mode == PPOM::MODE_DIRECT && s.code[0] && !hasHash;
+        s.cup = cupCodes() && s.mode == PPOM::MODE_DIRECT && s.code[0] && !hasHash;
         s.cupLine[0] = 0;
         s.cupNoticeFrames = 0;
         s.cupPlayed = s.cupReopen = false;
@@ -3171,6 +3231,11 @@ namespace OnlineMenu {
             memset(s.code, 0, sizeof(s.code));   // never render a streamed seat code
         } else {
             PPOM::asciiToU16(req.code, s.code, PPOM::CODE_LEN);
+        }
+        if (s.directQuestion) {
+            req.team = s.directChoice;
+            memcpy(req.cupCode, s.directId, sizeof(s.directId));
+            s.directQuestion = false;
         }
         // A launcher invite's code is searched once: cancelled, failed or played, START opens
         // the keypad afterwards as in a plain Direct (the code is in the recent codes then).
@@ -3217,9 +3282,12 @@ namespace OnlineMenu {
     // And on a build that does not meet the plugin's contract (Build::conforms, build.h): its
     // matches could not be set up, so nothing is started.
     bool appSinglesOnly() { return s.appState == 3; }
+    bool youGameOnly() { return s.appState >= 4; }
+    bool youGameRanked() { return s.appState == 5; }
+    bool cupCodes() { return PPOM::g_block.local.cupCodes != 0; }
     bool modesLocked()
     {
-        return (s.appState >= 0 && s.appState != 1 && !appSinglesOnly()) || !Build::conforms();
+        return (s.appState >= 0 && s.appState != 1 && !appSinglesOnly() && !youGameOnly()) || !Build::conforms();
     }
 
     void explainLockedMode()
@@ -3243,6 +3311,7 @@ namespace OnlineMenu {
             // bad one comes back as the room's error ("Ruleset not found.").
             postRoom(PPOM::ROOM_RULESET, 0, 0, code);
             s.roomError = false;
+            s.roomEnded = false;
             s.lastButtons = 0xFFFFFFFF;   // as a room code's START, below
             s.startGuard = START_GUARD_FRAMES;
             return;
@@ -3251,6 +3320,7 @@ namespace OnlineMenu {
             // Join Room: the code typed on the keypad's room-code mode (4 of the 20 letters).
             postRoom(PPOM::ROOM_JOIN, 0, 0, code);
             s.roomError = false;
+            s.roomEnded = false;
             s.roomText[0] = 0;
             // The keypad's START is still down: no press counts until every button is up (or it
             // opens the keypad again before Dolphin's answer is in). The pad system can also
@@ -3268,6 +3338,7 @@ namespace OnlineMenu {
 
     static void cleanup()
     {
+        s.directQuestion = false;
         s.pairWait = false;
         s.cup = false;
         s.cupNoticeFrames = 0;
@@ -3330,6 +3401,18 @@ namespace OnlineMenu {
                 unlock();
             }
         }
+        const bool question = !s.cup && s.mode == PPOM::MODE_DIRECT &&
+                              m.mmState == PPOM::MM_MATCHMAKING && m.percent == 3;
+        bool changed = !s.directQuestion;
+        if (question) {
+            for (int i = 0; i < 4; ++i) if (s.directId[i] != m.errorText[i]) changed = true;
+        }
+        if (question && changed) {
+            memcpy(s.directId, m.errorText, sizeof(s.directId));
+            s.directFresh = true;
+            s.directChoice = 0;
+        }
+        s.directQuestion = question;
         s.otherVersion = m.mmState == PPOM::MM_MATCHMAKING && m.percent == 1;
         PPOM::u16ToUtf8(s.peerName, sizeof(s.peerName), m.peerName, PPOM::NAME_LEN);
         PPOM::u16ToAscii(s.peerCode, m.peerCode, sizeof(s.peerCode));
@@ -3467,7 +3550,10 @@ namespace OnlineMenu {
             // Direct's loser, locked in with the character: the stage select once every other
             // player is locked in too, and the setup waits for the pick (Dolphin STAGE_PENDING).
             const u16 pick = OnlineMatch::pickedStage();
-            if (pick == OnlineMatch::PICK_CANCELLED) {
+            if ((pick == OnlineMatch::PICK_CANCELLED || pick == 0xFFFF) && stageDue()) {
+                lockInPick(game, drawnStage(), 0);
+                OnlineMatch::clearPickedStage();
+            } else if (pick == OnlineMatch::PICK_CANCELLED) {
                 // Left the stage select without a pick (B): unlocked, so the character can change
                 // again, and START locks in again.
                 unlock();
@@ -3488,11 +3574,16 @@ namespace OnlineMenu {
             lockIn(game, 0xFFFF, 0);
             return;
         }
+        if (fighterDue() && lockChar() >= 0) {
+            OnlineMatch::clearPickedStage();
+            lockIn(game, picksStage() ? drawnStage() : 0xFFFF, 0);
+            return;
+        }
         if (!(pressed & BTN_START) || lockChar() < 0) return;
         if (ranked && !(s.step.active && s.step.mayLock)) return;
         // A stage select left after the last connection ended (a pick, or B) is not this lock-in's:
         // the pick comes after it, on the stage select it opens.
-        OnlineMatch::clearPickedStage();
+        if (s.cup || PPOM::g_block.local.crossPlay) OnlineMatch::clearPickedStage();
         lockIn(game, picksStage() ? PPOM::STAGE_PENDING : 0xFFFF, 0);
     }
 
@@ -3791,7 +3882,8 @@ namespace OnlineMenu {
             char code[PPOM::CODE_LEN + 1];
             PPOM::u16ToAscii(code, st.code, sizeof(code));
             int n = 0;
-            if (st.state == 1) {
+            const bool cardCode = (st.state == 4 || st.state == 5) && s.mode == PPOM::MODE_DIRECT;
+            if (st.state == 1 || cardCode) {
                 for (; code[n]; n++) {
                     char ch = code[n];
                     bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
@@ -3802,8 +3894,10 @@ namespace OnlineMenu {
                     }
                 }
             }
-            memcpy(s.ownCode, code, n);
-            s.ownCode[n] = 0;
+            s.appDirectCode[0] = s.ownCode[0] = 0;
+            char* shown = cardCode ? s.appDirectCode : s.ownCode;
+            memcpy(shown, code, n);
+            shown[n] = 0;
             if (st.state == 1) u16Name(s.ownName, st.name);
             else s.ownName[0] = 0;
             if (!s.tagChosen) {
@@ -4001,8 +4095,8 @@ namespace OnlineMenu {
         else if (s.pairWait && partner >= 0 && (se.players[partner].roomSlot & PPOM::SLOT_READY))
             sprintf(buf, "Connecting to %s...", name);
         else if (partner >= 0 && !(se.players[partner].roomSlot & PPOM::SLOT_READY)) sprintf(buf, "Waiting for %s", name);
-        else if (partner >= 0) sprintf(buf, "Searching with %s...", name);
-        else strcpy(buf, "Searching for players");
+        else if (partner >= 0) sprintf(buf, TrainingRoom::running() ? "Searching with %s..." : "Searching 2v2 with %s...", name);
+        else strcpy(buf, TrainingRoom::running() ? "Searching for players" : "Searching 2v2...");
     }
 
     static void startSearch();
@@ -4270,11 +4364,12 @@ namespace OnlineMenu {
         const PPOM::RoomStatus& st = *(const PPOM::RoomStatus*)r.payload;
         char text[sizeof(s.roomText)];
         PPOM::u16ToUtf8(text, sizeof(text), st.text, sizeof(st.text) / 2);
-        bool error = st.error != 0;
+        bool error = st.error == 1;
         // The error sound when an error appears (Slippi's CSS; rooms-game-interface.md).
         if (error && (!s.roomError || strcmp(text, s.roomText) != 0)) playSE(SE_ERROR);
         s.roomPhase = st.phase <= PPOM::RP_IN ? st.phase : PPOM::RP_NONE;
         s.roomError = error;
+        s.roomEnded = st.error == 2;
         strncpy(s.roomText, text, sizeof(s.roomText) - 1);
         s.roomText[sizeof(s.roomText) - 1] = 0;
     }
@@ -4320,7 +4415,7 @@ namespace OnlineMenu {
                 return;
             }
             if (roomIn() && twosPartner() < 0) {
-                setStatus("Press START to search", false);
+                setStatus(searchPrompt(), false);
                 return;
             }
         }
@@ -4355,7 +4450,7 @@ namespace OnlineMenu {
             return;
         }
         // A declined code can leave a normal line while START already accepts another code.
-        if (s.roomText[0] && (roomActive() || s.roomError || s.roomEntry == ROOM_ENTRY_JOIN)) {
+        if (s.roomText[0] && (roomActive() || s.roomError || s.roomEnded || (cupCodes() && s.roomEntry == ROOM_ENTRY_JOIN))) {
             setStatus(s.roomText, s.roomError);
             return;
         }
@@ -4392,7 +4487,10 @@ namespace OnlineMenu {
         }
         if (s.lockStage != PPOM::STAGE_PENDING) return;
         const u16 pick = OnlineMatch::pickedStage();
-        if (pick == OnlineMatch::PICK_CANCELLED) {
+        if ((pick == OnlineMatch::PICK_CANCELLED || pick == 0xFFFF) && stageDue()) {
+            lockInPick(game, drawnStage(), 0);
+            OnlineMatch::clearPickedStage();
+        } else if (pick == OnlineMatch::PICK_CANCELLED) {
             unlock();
         } else if (pick != 0xFFFF) {
             lockInPick(game, pick, OnlineMatch::pickedAsl());
@@ -4908,6 +5006,11 @@ namespace OnlineMenu {
                 (sitting || (s.lockStage == PPOM::STAGE_PENDING) != roomPicksStage())) {
                 unlock();
             }
+            if (!setStep && !sitting && !roomLockedForNext() && (waiting || ownGame) && fighterDue() &&
+                lockChar() >= 0) {
+                OnlineMatch::clearPickedStage();
+                lockIn(roomGame(), roomPicksStage() ? drawnStage() : 0xFFFF, 0);
+            }
             s_sitPressHeld &= held | pressed;
             pressed &= ~s_sitPressHeld;
             if (pressed & BTN_START) {
@@ -4924,7 +5027,7 @@ namespace OnlineMenu {
                     }
                 } else if (!roomLockedForNext() && (waiting || ownGame) && lockChar() >= 0) {
                     // (nor is a stage select left as the room's last session ended: tickConnected)
-                    OnlineMatch::clearPickedStage();
+                    if (PPOM::g_block.local.crossPlay) OnlineMatch::clearPickedStage();
                     lockIn(roomGame(), roomPicksStage() ? PPOM::STAGE_PENDING : 0xFFFF, 0);
                 }
             }
@@ -5256,6 +5359,7 @@ namespace OnlineMenu {
         s.roomCreateSent = true;   // Dolphin sent it
         s.roomText[0] = 0;
         s.roomError = false;
+        s.roomEnded = false;
         s.roomSeen = false;        // the join sounds start over with the new room
         s.roomKickPort = -1;
         NetMenu::setReturnButton(0);   // back from the CSS: WITH FRIENDS, Create Room
@@ -5481,7 +5585,7 @@ namespace OnlineMenu {
             if (!roomIn()) {
                 // Join Room, or no longer in one: START enters a room code ("Creating room":
                 // the room is on its way, START is not the next step).
-                if (s.roomEntry == ROOM_ENTRY_CREATE && !s.roomError) return false;
+                if (s.roomEntry == ROOM_ENTRY_CREATE && !s.roomError && !s.roomEnded) return false;
                 return selectedChar() >= 0 && s.roomPhase != PPOM::RP_JOINING;
             }
             if (stepSession() && s.step.active)
@@ -5723,6 +5827,41 @@ namespace OnlineMenu {
             for (int i = 0; i < 6; i++) f[i] = 0;
             *(u32*)(ps + off + 0x30) = 0;
         }
+    }
+
+    // Polls keep running while the question is up. Derive fresh edges from
+    // the current buttons, since freezePads clears the native pressed history.
+    static bool tickDirectQuestion()
+    {
+        const u32 buttons = padButtons(0);
+        if (!s.directQuestion) {
+            if (s.directRelease) {
+                if (buttons & (BTN_A | BTN_B)) maskButtons(BTN_A | BTN_B);
+                else s.directRelease = false;
+            }
+            return false;
+        }
+        const int stick = stickSide();
+        const u32 edge = s.directFresh ? 0 : buttons & ~s.directButtons;
+        const bool left = (edge & BTN_DPAD_LEFT) || (!s.directFresh && stick < 0 && stick != s.directStick);
+        const bool right = (edge & BTN_DPAD_RIGHT) || (!s.directFresh && stick > 0 && stick != s.directStick);
+        s.directFresh = false;
+        s.directButtons = buttons;
+        s.directStick = stick;
+        s.directRelease = true;
+        if (edge & BTN_B) {
+            cancelOnCss();
+        } else if (left || right) {
+            if (left != right) {
+                s.directChoice = left ? 1 : 2;
+                playSE(SE_CURSOR);
+            }
+        } else if ((edge & BTN_A) && s.directChoice && s.cssMsg) {
+            startSearch();
+            playSE(SE_DECIDE);
+        }
+        freezePads();
+        return true;
     }
 
     static void pingAnswer(u8 answer)
@@ -6089,6 +6228,14 @@ namespace OnlineMenu {
             PPOM::post(PPOM::CMD_GET_ONLINE_STATUS, NULL, 0);
             s.statusFrames = 0;
         }
+        // The signed account code is for the Direct screen only. A fresh
+        // reply also clears a previous account's code after sign-out.
+        if (g_onlineCss && s.mode == PPOM::MODE_DIRECT && youGameOnly() && !s.cup &&
+            strcmp(scene, "scSelctCharacter") == 0 && ++s.statusFrames >= 60) {
+            const u8 direct = 3;
+            PPOM::post(PPOM::CMD_GET_ONLINE_STATUS, &direct, sizeof(direct));
+            s.statusFrames = 0;
+        }
         pollMailbox();
         pollMatchState();
         pollStep();
@@ -6201,7 +6348,7 @@ namespace OnlineMenu {
         followUsedPad();
         maskStart();
         // Ranked's ping check: its popup takes the controllers while it is up.
-        if (tickPingPopup()) {
+        if (tickDirectQuestion() || tickPingPopup()) {
             g_onlineCssLock = 1;
             updateStatus();
             if (s.statusDirty && s.cssMsg) {

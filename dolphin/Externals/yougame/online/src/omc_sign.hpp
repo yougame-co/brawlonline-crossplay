@@ -1,4 +1,4 @@
-// The signed bytes of YouGame's open matchmaker queue (web app/api/omc/queue/route.ts, lib/omc-queue.ts): a guest Find
+// The signed bytes of YouGame's open matchmaker queue: a guest Find
 // queues there with no YouGame account. The session key signs the request and the queue socket's upgrade; the player
 // key signs the delegation. Nothing here keeps or logs a key or a signature.
 #pragma once
@@ -70,7 +70,7 @@ inline std::string omcDecodeBase64(const std::string& s) {
   }
   return omcBase64(out)==s ? out : "";
 }
-// What the player key signs (crossplay IDENTITY.md "Keys"): "omc deleg1" ‖ profile ‖ session key ‖ seat u8 ‖ not after
+// What the player key signs: "omc deleg1" ‖ profile ‖ session key ‖ seat u8 ‖ not after
 // u64 big-endian.
 inline std::string omcDelegationBytes(const std::string& profile, const std::string& session32, uint8_t seat, uint64_t notAfter) {
   std::string m = "omc deleg1" + profile + session32;

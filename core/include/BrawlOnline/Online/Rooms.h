@@ -135,6 +135,7 @@ struct Snapshot
   // sent room-create itself; the game goes to the room CSS as Create Room without sending one.
   u8 create_seq = 0;
   std::string text;           // the status line ("" = the game's own)
+  bool ended = false;         // the other player chose to leave: `text` says so calmly, START is free again
   bool error = false;
   u32 serial = 0;             // changes with text, error, phase or the view
   bool game_active = false;   // a room game runs (room-start .. room-back)
@@ -142,6 +143,7 @@ struct Snapshot
   // still says the game goes on (its other players are not back yet): mm adds them to the members'
   // `wins` when it is over, so the panels show them meanwhile (bug report #196).
   std::array<u8, 4> unsettled_wins{};
+  bool hide_room_code = false;  // display only, never change the room or party id
 };
 Snapshot GetSnapshot();
 // The screen the game reports (LOCAL.screen, Screen), for the chat window: Match while a match runs.

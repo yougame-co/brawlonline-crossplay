@@ -5,12 +5,25 @@
 #include "match_test.cpp"
 #undef main
 #include "../src/online.cpp"
+#include "program_hash.hpp"
 
 namespace {
 std::string nativeFile="{}";
 int stagingLogs=0;
+std::atomic<int> bigReads{0}, bigReadsEnded{0};
+bool bigProgram=false;
 struct RuntimeSite:Site {
   using Site::Site;
+  OwnThreads hashing; // as the real platforms: a program so big that reading it never ends by itself
+  void hashProgram(std::function<void(std::string)> done) override {
+    if (!bigProgram) return Site::hashProgram(std::move(done));
+    hashing.run([](const Stopped& stopped) {
+      ++bigReads;
+      while (!stopped) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      ++bigReadsEnded;
+    });
+  }
   std::string nativeConfig() override { return readNativeConfig(); }
   void log(const std::string& text) override {
     if (text=="YouGame online: the YouGame app runs on staging; using staging") ++stagingLogs;
@@ -370,6 +383,19 @@ void shutdown() {
   for (int i=0; !weak.expired() && i<100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
   assert(weak.expired() && !shuttingDown);
 }
+// A game may close in the middle of the version question. No thread may be left reading the program afterwards.
+void closeWhileHashing() {
+  bigProgram=true;
+  auto s=ensure();assert(s);
+  s->loop.post([s]{ s->platform->hashProgram([](std::string){ assert(false); }); });
+  while (!bigReads) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  s.reset();
+  const auto from=std::chrono::steady_clock::now();
+  close(nullptr);
+  assert(bigReads==1 && bigReadsEnded==1);
+  assert(std::chrono::steady_clock::now()-from<std::chrono::milliseconds(2900)); // not the 3 s limit
+  bigProgram=false;
+}
 void runtime(bool app, bool signedOut=false) {
   Session s;apiEnabled=true; // this game called yougame_online_match()
   auto site=std::make_unique<Site>("alice");auto* fake=site.get();
@@ -483,4 +509,64 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);runtime(true,true);routing();copyAge();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+// The match page's code comes with the app's first hello answer and waits for the game, once.
+void cupPrefill() {
+  char code[13]="unchanged";
+  const auto answer=[](const char* result,bool ok=true) {
+    return std::string("yg {\"re\":1,\"ok\":")+(ok?"true":"false")+",\"result\":{\"netBroker\":{\"mode\":\"internet\"},\"app\":true"+result+"}}";
+  };
+  assert(!yougame_online_cup_code(nullptr) && !yougame_online_cup_code(code) && !code[0] && !get()); // nothing starts
+  apiEnabled=true;
+  relay(nullptr,0,[](void*,const char*,size_t) { return 0; },nullptr);
+  for (const char* none:{"",R"(,"omcCupCode":"")",R"(,"omcCupCode":null)",R"(,"omcCupCode":5)",R"(,"omcCupCode":"KFQBT")",
+                         R"(,"omcCupCode":"KFQBTXKFQBTXK")",R"(,"omcCupCode":"KFQB7X")",R"(,"omcCupCode":"KFQ BTX")",
+                         R"(,"omcCupCode":"KF\nBTX")"}) {
+    const auto line=answer(none);heard(nullptr,line.data(),line.size());
+    assert(!yougame_online_cup_code(code) && !code[0]);
+  }
+  const auto refused=answer(R"(,"omcCupCode":"KFQBTX")",false);heard(nullptr,refused.data(),refused.size());
+  assert(!yougame_online_cup_code(code));
+  // The game's own client had the hello: over stdio, before this library ever started.
+  for (const std::string sent:{"KFQBTX","kfqbtx","KFQBTXKFQBTX"}) {
+    const auto line=answer((",\"omcCupCode\":\""+sent+"\"").c_str());heard(nullptr,line.data(),line.size());
+    assert(!get() && relayHello.find("omcCupCode")==std::string::npos && !relayHello.empty());
+    assert(yougame_online_cup_code(code)==1 && code==upperCode(sent));
+    assert(!yougame_online_cup_code(code) && !code[0]);
+  }
+  relay(nullptr,0,nullptr,nullptr);
+  // The library's own client had it. A later hello without one never clears it.
+  MatchConfig cfg;cfg.slug="game";
+  auto s=fixture(cfg);
+  auto line=answer(R"(,"omcCupCode":"KFQBTX")");privateHeard(s.get(),line.data(),line.size());
+  line=answer("");privateHeard(s.get(),line.data(),line.size());s->loop.turn();
+  char status[1024];assert(s->match->status(status,sizeof status)>0 && std::string(status).find("KFQBTX")==std::string::npos);
+  assert(yougame_online_cup_code(code)==1 && !std::strcmp(code,"KFQBTX") && !yougame_online_cup_code(code));
+  for (const auto& text:static_cast<Site&>(*s->platform).logs) assert(text.find("KFQBTX")==std::string::npos);
+  *current={};s->loop.clear();
+  // Asking for the code while a search runs on another route starts no client and never ends the search.
+  const auto launched=[](const char* value) {
+#ifdef _WIN32
+    assert(_putenv_s("YOUGAME_GAME",value)==0);
+#else
+    assert((*value?setenv("YOUGAME_GAME",value,1):unsetenv("YOUGAME_GAME"))==0);
+#endif
+  };
+  const auto phase=[&] { assert(s->match->status(status,sizeof status)>0);return str(value(status),"phase"); };
+  launched("game");
+  s=fixture(cfg);
+  auto other=cfg;other.slug="other";s->route(other);
+  auto* host=s->host.get();
+  s->match->find("queue","{}",MatchConfig::read("{}",other));assert(phase()=="queue");
+  for (int i=0;i<2;++i) {
+    assert(!yougame_online_cup_code(code) && !code[0]);s->loop.turn();
+    assert(phase()=="queue" && s->host.get()==host && s->routed.slug=="other" && !s->client && !s->cupAsked);
+  }
+  // Once nothing runs, the library asks the app, one time. The client here is already up, so no channel opens.
+  s->match->cancel();s->match->resetSnapshot();assert(phase()=="idle");
+  s->route(s->config);s->client=true;
+  assert(!yougame_online_cup_code(code));s->loop.turn();assert(s->cupAsked && s->client);
+  assert(!yougame_online_cup_code(code));s->loop.turn();assert(s->cupAsked);
+  s->client=false;launched("");
+  *current={};s->loop.clear();
+}
+int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);runtime(true,true);routing();copyAge();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);cupPrefill();firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();closeWhileHashing();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

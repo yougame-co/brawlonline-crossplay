@@ -83,13 +83,12 @@
   }
 }
 
-/* A flex box, so the name isn't on a line of text, whose own height put it and the flag above the dot's middle. */
 .tabName {
   flex: 1;
-  display: flex;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .offlineDot,
@@ -437,7 +436,7 @@
 
 .playerName {
   display: flex;
-  align-items: center; /* the flag and badges level with the name; the code keeps the name's baseline (user_name) */
+  align-items: baseline;
   gap: 6px;
   min-width: 0;
   flex: 1;

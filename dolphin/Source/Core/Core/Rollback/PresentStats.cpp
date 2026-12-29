@@ -22,7 +22,6 @@
 
 #include <fmt/format.h>
 #ifdef _WIN32
-#include <Windows.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -765,18 +764,6 @@ bool SkipPauseOn()
   return on;
 }
 
-// For the log line of a slow GPU: whether the PC runs on its battery now. A laptop that is unplugged,
-// or whose charger gives too little, lowers its clocks in the middle of a game (bug report #1060).
-std::string_view PowerNote()
-{
-#ifdef _WIN32
-  SYSTEM_POWER_STATUS status{};
-  if (GetSystemPowerStatus(&status) && status.ACLineStatus == 0)
-    return "; the PC is on battery";
-#endif
-  return "";
-}
-
 void EndBacklogRun()
 {
   s_skipped_at.reset();
@@ -797,8 +784,8 @@ void EndBacklogRun()
       NOTICE_LOG_FMT(CORE,
                      "Present: the video thread was up to {:.0f} ms behind the game; skipped {} "
                      "pictures, then showed the rest late: a skip did not bring the next picture "
-                     "sooner (the GPU is slow to draw them){}",
-                     s_backlog_max_ms, s_backlog_skips, PowerNote());
+                     "sooner (the GPU is slow to draw them)",
+                     s_backlog_max_ms, s_backlog_skips);
     }
   }
   s_backlog_skips = 0;

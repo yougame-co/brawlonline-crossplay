@@ -25,7 +25,9 @@
 #include "Core/Rollback/MachineSession.h"
 #include "Core/Rollback/ReplayPlayback.h"
 #include "Core/System.h"
+#ifdef BO_SHARED_POOL
 #include "OmcKit.h"
+#endif
 #include "InputCommon/GCPadStatus.h"
 
 namespace SerialInterface
@@ -134,8 +136,10 @@ void CSIDevice_GCController::HandleMoviePadStatus(Movie::MovieManager& movie, in
                                                   GCPadStatus* pad_status)
 {
   movie.SetPolledDevice();
+#ifdef BO_SHARED_POOL
   if (OmcKit::Attached() && OmcKit::Pad(device_number, pad_status))
     return;
+#endif
   if (NetPlay_GetInput(device_number, pad_status))
   {
   }

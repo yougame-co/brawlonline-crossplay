@@ -607,7 +607,7 @@ static void stuck_lobby(void) {
 }
 
 /* The first lock starts a deadline, on either seat, even on a busy select screen. */
-static void pick_wait(int first) {
+static void pick_wait(int first, uint32_t limit) { /* seconds; 0: as the library has it */
   static const net n = {"one pick", 20000, 5000, 0, 0, 0, 0, 8, 0, 600};
   static side d[2];
   const uint8_t picks[4] = {0, 0, 0, 1}, hover[4] = {0, 0, 0, 2};
@@ -620,7 +620,10 @@ static void pick_wait(int first) {
   CHECK(omc_offer_shared_picks(d[!first].s));
   from = t_now;
   CHECK(!omc_propose(d[first].s, picks, sizeof picks));
-  run(d, 50, any_left);
+  if (limit) { /* also once the first pick is in, on either side */
+    omc_session_second_pick(d[0].s, limit * 1000000u), omc_session_second_pick(d[1].s, limit * 1000000u);
+  } else limit = 60;
+  run(d, limit - 10, any_left);
   if (!first) { /* a failed SETUP must not erase the first player's pick deadline */
     const uint8_t setup[8] = {9, 2, 3, 4, 0, 0, 1, 44};
     omc_defer_host_setup(d[0].s);
@@ -637,7 +640,7 @@ static void pick_wait(int first) {
   CHECK(!strcmp(omc_left_text(d[first].why), "The other player didn't pick in time"));
   CHECK(!strcmp(omc_session_evidence(d[first].s)->reason, "pick-timeout"));
   CHECK(!strcmp(omc_session_evidence(d[!first].s)->reason, "picks"));
-  CHECK(t_now - from >= 59900000u && t_now - from <= 60100000u);
+  CHECK(t_now - from >= limit * 1000000u - 100000u && t_now - from <= limit * 1000000u + 100000u);
   omc_session_free(d[0].s), omc_session_free(d[1].s);
 }
 
@@ -2078,7 +2081,7 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && !strcmp(argv[1], "--stage-wait")) {
     t_now = 1000000;
-    pick_wait(0), pick_wait(1);
+    pick_wait(0, 0), pick_wait(1, 0), pick_wait(0, 100), pick_wait(1, 100);
     wait_in_lobby();
     late_pick(); /* non-BO hosts retain the original order */
     return failed != 0;
@@ -2136,7 +2139,7 @@ int main(int argc, char** argv) {
   choosing();
   late_pick();
   stuck_lobby();
-  pick_wait(0), pick_wait(1);
+  pick_wait(0, 0), pick_wait(1, 0), pick_wait(0, 100), pick_wait(1, 100);
   left_text();
   didnt_start();
   wait_in_lobby();

@@ -268,7 +268,7 @@ int StageReturn()
     const auto finish = [&] {
       CHECK(Run(5, open) && !sent_proposals && !loaded);
       // As in the menu: with the other player's pick there the stage select opens.
-      CHECK(PPOM::Lobby().ready_seconds > 50 && PPOM::Lobby().ready_ports == 3);
+      CHECK(PPOM::Lobby().ready_seconds > 50 && PPOM::Lobby().ready_seconds <= 60 && PPOM::Lobby().ready_ports == 3);
       Run(20);
       CHECK(!sent_proposals && our_end.empty());
       Gprb::Session::local.stage_pick = 0x21;
@@ -464,6 +464,7 @@ int main(int argc, char** argv)
   CHECK(Has(R"("guest":true)") && Has(R"("account":"auto")") && !Has("own_mm") && !Has("omc_engine_release"));
   Tell(YG_MATCH_STATUS, R"({"phase":"queue","queued":true,"cup":{"match":"m1","bestOf":5,"opponent":"Ada","until":0}})");
   CHECK(Cup::Read().text == "Waiting for Ada" && !Cup::Read().failed);
+  cancels = 0;
   MockClock::time += std::chrono::minutes(30);  // waiting is no timeout while the seat is held
   Tell(-1, status_json);
   CHECK(OmcKitFind::Searching() && cancels == 0);
@@ -560,6 +561,7 @@ int main(int argc, char** argv)
   Tell(YG_MATCH_FAILED, R"({"code":"app_update_required"})");
   CHECK(Cup::Read().failed && Cup::Read().text == "Update YouGame to play tournament matches.");
   Stop();
+  app_hello = R"({"app":false,"signedIn":true,"netBroker":{"mode":"yougame"}})";
   Search();
   Tell(YG_MATCH_FAILED, R"({"code":"cup_account","error":"This match belongs to another account. You're signed in as Bo."})");
   CHECK(Cup::Read().text == "This match belongs to another account. You're signed in as Bo.");

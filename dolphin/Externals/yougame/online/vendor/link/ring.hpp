@@ -1,4 +1,4 @@
-// The section shared with the game (docs/NATIVE_NET_DIRECT.md, "The datagram channel"). The game is
+// The section shared with the game. The game is
 // untrusted and can write any byte of it at any time, so the helper:
 //   - keeps its own ring counters privately and only ever reads the game's counter;
 //   - copies a slot's header once into private memory, checks it, then copies the payload;

@@ -1,9 +1,9 @@
-// yougame-links: the data plane of a native game's direct links (docs/NATIVE_NET_DIRECT.md).
+// yougame-links: the data plane of a native game's direct links.
 //
 //   POSIX: yougame-links --section-fd N --wait-fd N --wake-fd N [--relay-only 0|1]
 //   --dir is accepted only by yougame-links-test (legacy test fixtures).
 //
-// The app (desktop/src/direct-helper.ts) sends one JSON command per line on stdin and reads one
+// The app sends one JSON command per line on stdin and reads one
 // answer or event per line on stdout. Nothing else is ever written to stdout, and stderr carries
 // only fixed text: no address, port, candidate, credential, key or packet is ever printed.
 //
@@ -314,7 +314,7 @@ struct PacketTrace {
     row = {(now - start) / 1000, wireAt ? (now - wireAt) / 1000 : 0, link, bytes, uint16_t(depth), tx};
     return &row;
   }
-  // Pump only. Each line carries its own Unix epoch anchor for alignment with Orca's frame log.
+  // Pump only. Each line carries its own Unix epoch anchor for alignment with the original client’s frame log.
   std::string line(size_t end) {
     std::string s = "{\"event\":\"packetTrace\",\"anchorUs\":" + std::to_string(anchorUs) + ",\"rows\":[";
     const size_t stop = std::min(end, sent + BATCH);

@@ -50,6 +50,8 @@ struct SearchOptions
   // The game's own search (GameBridge's FIND_OPPONENT): the game stopping cancels it while it has
   // not connected yet, as the game leaving the CSS does (CLEANUP_CONNECTION).
   bool cancel_on_stop = false;
+  u8 direct_source = 0;  // 1 YouGame, 2 Brawl Online. Only after a matching question.
+  u64 direct_question = 0;
 };
 
 // Slippi's FIND_OPPONENT: starts a search. Fails only while a search is already running.
@@ -72,6 +74,7 @@ struct MatchState
   std::optional<Match> match;
   std::string handoff;  // "", "started", "kept", "failed"
   SessionStatus session;
+  u64 direct_question = 0;
   std::string cup_line;  // safe CSS notice or score, never the seat code
   bool cup_played = false;  // the set is over and reported: B opens the code box again
 #ifdef BO_SHARED_POOL
@@ -90,8 +93,9 @@ const char* CupLeaveQuestion();
 bool CupCodeOver(const std::string& code);
 // Snapshot the game's wait. Take only that generation, before BO finds a peer.
 OmcKit::PPOM::SharedTarget SharedSearch(u64 take = 0);
-// The player's opt-in for every supported mode. Off until the window says so.
-void AllowShared(bool on);
+// `codes`: a code the player types (tournament, room, Direct) and a room they create may ask YouGame.
+// `searches`: searches among strangers may, too. Both off until the window says so.
+void AllowShared(bool codes, bool searches);
 #endif
 // The mode of the search running (or connected, until Cleanup), if any. Lock-free: the loop top
 // reads it every frame (SpeedCheck).

@@ -244,8 +244,8 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
     bool active = false;
     std::map<std::string, std::string> seats, history;
     std::map<std::string, std::optional<std::string>> accounts;
-    // Players the server says share this one's public address.
-    std::set<std::string> present, dropped, lanMarks;
+    // lanMarks: players the server says share this one's public address. lanSaid: those it has spoken about at all.
+    std::set<std::string> present, dropped, lanMarks, lanSaid;
   };
   struct Seat {
     std::string seat;
@@ -410,6 +410,15 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
 #else
     return l.room->lanMarks.count(l.peer) && !l.relayOnly;
 #endif
+  }
+  // A link that is up over the home network is the match itself. Losing only the room's connection leaves it alone.
+  static bool keepsLan(const Link &l) { return l.up && l.lanAllowed; }
+  // The link's room is back on a new connection, where no player is marked yet. An open home link keeps its mark
+  // until the server speaks about that player.
+  void rebind(const std::shared_ptr<Link> &l, const std::shared_ptr<Room> &r) {
+    if (keepsLan(*l) && !r->lanSaid.count(l->peer)) r->lanMarks.insert(l->peer);
+    l->room = r;
+    syncLan(l);
   }
   void syncLan(const std::shared_ptr<Link> &l) {
     const bool allowed = lanFor(*l);
@@ -828,9 +837,9 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
         }
       }
       r.seats = std::move(seats);
-      // An away player keeps the mark; one who is gone from the list loses it.
+      // An away player keeps the mark, and so does one who may still reconnect; anyone else gone from the list loses it.
       for (auto it = r.lanMarks.begin(); it != r.lanMarks.end();)
-        it = listed.count(*it) ? std::next(it) : r.lanMarks.erase(it);
+        it = listed.count(*it) || r.dropped.count(*it) ? std::next(it) : r.lanMarks.erase(it);
     }
     const auto self = r.seats.find(r.me);
     r.identity = "[" + json::quote(r.code) + "," + json::quote(r.game) + "," + json::quote(r.me) + "," +
@@ -863,6 +872,8 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
     auto weak = weak_from_this();
     l->graceTimer = later(20000, [weak, l, code] {
       if (auto s = weak.lock()) {
+        // Too late for this link. A player who returns after all is marked by the server again.
+        if (l->room->dropped.count(l->peer)) l->room->lanMarks.erase(l->peer);
         if (!l->room->active) {
           bool other = false;
           for (const auto &item : s->links)
@@ -877,8 +888,7 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
   void recover(const std::shared_ptr<Room> &r) {
     for (const auto &l : snapshot())
       if (l->grace && *l->grace > loop.now() && canRebind(*l, *r)) {
-        l->room = r;
-        syncLan(l);
+        rebind(l, r);
         l->grace.reset();
         loop.cancel(l->graceTimer);
         l->graceTimer = 0;
@@ -891,7 +901,7 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
       rooms.erase(room);
       r->lanMarks.clear();
       for (const auto &l : snapshot())
-        if (l->room->conn == conn) syncLan(l);
+        if (l->room->conn == conn && !(unexpected && keepsLan(*l))) syncLan(l);
     }
     for (auto it = early.begin(); it != early.end();)
       if (it->second.conn == conn)
@@ -1010,6 +1020,7 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
       for (const auto &item : r->seats)
         if (item.second == "slot:" + std::to_string(*slot)) peer = item.first;
     if (peer == r->me || !r->seats.count(peer) || !r->present.count(peer)) return;
+    r->lanSaid.insert(peer);
     if (yes(v, "same"))
       r->lanMarks.insert(peer);
     else
@@ -1040,10 +1051,8 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
         if (l->room->conn == meta.conn || (same && l->room->match != r->match)) {
           if (!canRebind(*l, *r))
             finish(l, "room_closed");
-          else if (l->room->conn == meta.conn) {
-            l->room = r;
-            syncLan(l);
-          }
+          else if (l->room->conn == meta.conn)
+            rebind(l, r);
         }
       }
       rooms[meta.conn] = r;
@@ -1079,7 +1088,13 @@ struct Links::Impl : std::enable_shared_from_this<Links::Impl> {
     }
     if (type == "away" && !peer.empty() && peer != r->me && keep) r->dropped.insert(peer);
     if (changed) update(*r, v);
-    if (type == "leave") r->lanMarks.erase(peer);
+    if (type == "leave") {
+      bool home = false;
+      for (const auto &l : snapshot())
+        if (l->room->conn == r->conn && l->peer == peer && keepsLan(*l)) home = true;
+      // Only their connection to the room dropped: an open home link stays, like any other link.
+      if (!(home && transport && r->dropped.count(peer))) r->lanMarks.erase(peer);
+    }
     if ((type == "leave" || type == "away") && !peer.empty())
       for (const auto &l : snapshot())
         if (l->room->conn == r->conn && l->peer == peer) {

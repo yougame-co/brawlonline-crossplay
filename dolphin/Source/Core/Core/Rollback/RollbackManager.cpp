@@ -960,11 +960,20 @@ void RollbackManager::ToggleFrameSave()
 #if ROLLBACK_VALIDATE
     InvalidateValSnapshots();
 #endif
+#ifdef BO_SHARED_POOL
     NOTICE_LOG_FMT(BRAWLBACK, "Rollback: frame-save ON ({} slots)", NUM_SAVE_SLOTS);
+#else
+    OSD::AddMessage(fmt::format("Rollback: frame-save ON  ({} slots)", NUM_SAVE_SLOTS), 3000,
+                    OSD::Color::GREEN);
+#endif
   }
   else
   {
+#ifdef BO_SHARED_POOL
     NOTICE_LOG_FMT(BRAWLBACK, "Rollback: frame-save OFF");
+#else
+    OSD::AddMessage("Rollback: frame-save OFF", 3000, OSD::Color::YELLOW);
+#endif
   }
 }
 

@@ -205,6 +205,7 @@ bool Match::meshCommit(const V& f) {
       (!*slot || m->equiv.find(matchHex(game.substr(0,32)))==std::string::npos))) return false;
   const auto now=uint64_t(loop_.wall()/1000+guestSkew_);
   size_t local=0;
+  bool late=false;
   std::set<std::string> players;
   for (int i=0;i<r.n_ports;i++) {
     const auto& row=r.ports[i];
@@ -213,18 +214,20 @@ bool Match::meshCommit(const V& f) {
         uint8_t(seat[2])!=row.team_id || !players.insert(seat.substr(3)).second) return false;
     if (hosted_ && matchHex(seat.substr(3))!=hosted_->playerKeys[row.peer_id]) return false;
     if (row.peer_id==*slot) {
-      if (local>=localSeats_.size() || localSeats_[local].player!=seat.substr(3) || localSeats_[local].expiry<now) return false;
+      if (local>=localSeats_.size() || localSeats_[local].player!=seat.substr(3)) return false;
+      late|=localSeats_[local].expiry<now;
       ++local;
     }
   }
   const auto until=t.field(6);
-  if (local!=localSeats_.size() || until.size()!=8 || number(until)<now ||
-      (hosted_ && (number(until)!=hosted_->deadline || now>=hosted_->deadline)) ||
+  if (local!=localSeats_.size() || until.size()!=8 || (hosted_ && number(until)!=hosted_->deadline) ||
       t.field(7)!=offerRoster_ || t.field(8)!=offerPolicy_ || t.field(9)!=offerDigest_) return false;
   const auto signedBytes="omc1 ticket"+m->ticket.substr(0,t.at);
   const auto sig=t.field(15);
   if (sig.size()!=64 || t.at!=m->ticket.size() ||
       crypto_ed25519_check(u8(sig),u8(active_.issuerKey),u8(signedBytes),signedBytes.size())) return false;
+  // A guest's time is corrected to the site's. An account has only this PC's clock to go by.
+  if (late || number(until)<now || (hosted_ && now>=hosted_->deadline)) { clockOff_=!guest(); return false; }
   const auto* pairs=o->get("pairs");
   if (!pairs || pairs->array.size()!=size_t(r.n_peers-1)) return false;
   std::set<int> ids{int(*slot)};
@@ -478,6 +481,7 @@ void Match::meshTick() {
   if (!config_.dataDir.empty())
     for (auto& path:platform_.listFiles(config_.dataDir+"/Receipts",".receipt")) before_.insert(std::move(path));
   std::lock_guard lock(snapshot_);
+  if (runningFind_!=requestedFind_) return;
   readyMesh_=mesh_; handed_=false; taken_=failed_=false;
   phase_=shownPhase_="matched"; text_="Match ready."; ++shown_;
   status_=Object().str("phase",phase_).str("text",text_).flag("queued",false).num("major",1).num("minor",m.minor).text();
@@ -509,9 +513,10 @@ void Match::meshAbort(bool admission,bool timeout) {
     return failMatch("Couldn't start the group match.",true,"peer_no");
   if (phase_=="queue" && !accepted_.empty())
     send(conn_,Object().str("type","didnt-start").str("proposal",accepted_).str("reason",why).text());
-  const std::string message=mode_!="queue"?why:admission?"Update your game to play this mode.":"The group match ended.";
+  const bool clock=std::exchange(clockOff_,false);
+  const std::string message=clock?CLOCK_OFF:mode_!="queue"?why:admission?"Update your game to play this mode.":"The group match ended.";
   if (phase_=="matched" || phase_=="queue") tellMatchFailed(message,why.c_str());
-  fail(message,why.c_str());
+  fail(message,why.c_str(),clock?"clock":"other");
 }
 void Match::meshEnd() {
   if (hosted_) {
@@ -601,7 +606,7 @@ int Match::takeMesh(void* config,void* callbacks,unsigned char* minor) {
   if (c.struct_size!=sizeof c || c.roster.struct_size!=sizeof c.roster || cb.struct_size!=sizeof cb) return -1;
   std::lock_guard lock(snapshot_);
   if (failed_) return -1;
-  if (!readyMesh_ || handed_ || phase_!="matched") return 0;
+  if (runningFind_!=requestedFind_ || !readyMesh_ || handed_ || phase_!="matched") return 0;
   using Holder=std::shared_ptr<Mesh>;
   auto* holder=new Holder(readyMesh_);
   c=readyMesh_->config; *minor=readyMesh_->minor;

@@ -160,10 +160,12 @@ public:
   std::optional<TimePoint> ScheduledHostTime() override { return Timing().ScheduledHostTime(); }
   void SleepUntil(TimePoint time_point) override { Timing().SleepUntil(time_point); }
 
+#ifdef BO_SHARED_POOL
   void PrepareSnapshotMemory(bool whole_machine) override
   {
     Rollback::RollbackManager::Get().PrepareSnapshotMemory(whole_machine);
   }
+#endif
   void BeginRegionMode(const Ranges& ranges, const Ranges& exclude) override
   {
     Rollback::RollbackManager::Get().BeginRegionMode(ranges, exclude);

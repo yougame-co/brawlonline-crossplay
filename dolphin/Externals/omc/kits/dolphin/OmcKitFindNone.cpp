@@ -164,6 +164,8 @@ bool Join(const std::string& code, std::string* why)
 bool GuestRoomCodes() { return false; }
 bool GuestDirect() { return false; }
 std::string HostedRoom(uint64_t) { return {}; }
+bool ShowHostedCode(uint64_t, const std::string&) { return false; }
+bool CreateFailed(uint64_t) { return false; }
 bool RoomClosed(uint64_t) { return false; }
 std::string RoomLobby(uint64_t, std::string&, RoomControls&) { return {}; }
 bool RoomCommand(uint64_t, const char*, int64_t, int, const std::string&) { return false; }

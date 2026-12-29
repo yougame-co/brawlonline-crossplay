@@ -808,6 +808,127 @@ void homeNetwork() {
   // A player who hides their address never gets a home-network link.
   early.remote(true);
   assert(offers(early).back().flag("lanAllowed") == false && offers(early).back().flag("relayOnly") == true);
+
+  // An open home link is the match. Losing only the room's connection never ends it before the usual 20 seconds.
+  const auto home = [&](Fixture &f) {
+    f.ready();
+    f.remote();
+    f.wire()->message(net("\"bob\"", true));
+    f.loop.pump();
+    f.platform.event("up", 1, ",\"path\":\"lan\",\"rttMs\":1");
+    f.loop.pump();
+    assert(str(f.events("direct", "up").front(), "path") == "lan");
+  };
+  const auto ended = [](Fixture &f) {
+    const auto close = f.events("direct", "close");
+    assert(close.size() <= 1);
+    return close.empty() ? std::string{} : str(close.front(), "code");
+  };
+  const auto back = [](Fixture &f) {
+    f.wire()->drop();
+    f.loop.pump();
+    f.healthy(5000);
+    f.open();
+    f.welcomeRoom();
+    f.loop.pump();
+  };
+  const auto leave = [](Fixture &f, const char *reason) {
+    f.wire()->message(value(Object()
+                                .str("t", "leave")
+                                .raw("player", "{\"id\":\"bob\"}")
+                                .str("reason", reason)
+                                .raw("players", "[{\"id\":\"alice\",\"seat\":0}]")
+                                .text()));
+    f.loop.pump();
+  };
+  const auto players = value("{\"t\":\"players\",\"players\":[{\"id\":\"alice\",\"seat\":0},{\"id\":\"bob\",\"seat\":1}]}");
+  {
+    // This player's connection drops and comes back. The server confirms the same home, and later takes it back.
+    Fixture f;
+    home(f);
+    back(f);
+    f.healthy(20001);
+    assert(ended(f).empty());
+    f.wire()->message(net("\"bob\"", true));
+    f.healthy(20001);
+    assert(ended(f).empty());
+    f.wire()->message(net("\"bob\"", false));
+    f.loop.pump();
+    assert(ended(f) == "closed");
+  }
+  {
+    // Back from another network: the server's word ends the link at once.
+    Fixture f;
+    home(f);
+    back(f);
+    assert(ended(f).empty());
+    f.wire()->message(net("\"bob\"", false));
+    f.loop.pump();
+    assert(ended(f) == "closed");
+  }
+  {
+    // The room never comes back.
+    Fixture f;
+    home(f);
+    f.wire()->drop();
+    f.loop.pump();
+    f.healthy(19999);
+    assert(ended(f).empty());
+    f.loop.advance(1);
+    assert(ended(f) == "room_closed");
+  }
+  {
+    // The link itself dies while the room is away.
+    Fixture f;
+    home(f);
+    f.wire()->drop();
+    f.loop.pump();
+    f.loop.advance(9999);
+    assert(ended(f).empty());
+    f.loop.advance(1);
+    assert(ended(f) == "lost");
+  }
+  {
+    // The other player's connection drops and comes back.
+    Fixture f;
+    home(f);
+    leave(f, "dropped");
+    f.healthy(5000);
+    assert(ended(f).empty());
+    f.wire()->message(players);
+    f.loop.pump();
+    f.healthy(20001);
+    assert(ended(f).empty());
+    f.wire()->message(net("\"bob\"", false));
+    f.loop.pump();
+    assert(ended(f) == "closed");
+  }
+  {
+    // The other player never comes back in time. Later they are a stranger until the server marks them again.
+    Fixture f;
+    home(f);
+    leave(f, "dropped");
+    f.healthy(20000);
+    assert(ended(f) == "peer_left");
+    f.wire()->message(players);
+    f.loop.pump();
+    assert(f.ask("directOpen", value("{\"conn\":1,\"peer\":\"bob\"}")).ok);
+    assert(offers(f).back().flag("lanAllowed") == false);
+  }
+  // Leaving for good, on either side, ends it at once.
+  for (const char *reason : {"left", "kicked"}) {
+    Fixture f;
+    home(f);
+    leave(f, reason);
+    assert(!ended(f).empty());
+  }
+  {
+    Fixture f;
+    home(f);
+    assert(f.ask("netClose", value("{\"conn\":1}")).ok);
+    f.loop.pump();
+    assert(!ended(f).empty());
+  }
 }
 void timingAndRecovery() {
   for (bool allocated : {false, true}) {

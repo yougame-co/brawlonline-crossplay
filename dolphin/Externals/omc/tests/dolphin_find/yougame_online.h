@@ -101,6 +101,7 @@ struct yg_result
   const char* result_json;
   const char* code = "";
   struct { const char* player_message; } feedback{};
+  long long id = 1;
 };
 enum { YG_TRANSPORT_NONE, YG_TRANSPORT_STDIO, YG_TRANSPORT_LOCAL };
 #define OMC_KIT_TEST_ONLINE 1
@@ -147,6 +148,11 @@ inline int yg_online_pair_key(char* key)
   key[64] = 0;
   return 1;
 }
+// Offline BO fixture only. The real .38 header has no signed group capability.
+#if defined(OMC_KIT_TEST_CLOCK) && defined(BO_YOUGAME_CARD)
+#define OMC_TEST_SIGNED_TEAM_TRANSPORT 1
+inline bool mock_signed_team_transport = false;
+#endif
 #define YG_MATCH_ROOM_LOBBY 1
 #define YG_MATCH_ROOM_START 1
 inline int yg_online_room_command(const char*, int64_t, int, const char*) { return 1; }
@@ -178,6 +184,7 @@ struct yg_config
 };
 inline std::string mock_client_slug, mock_client_version;
 inline int mock_client_staging;
+inline std::string mock_client_caps, mock_code_body;
 inline void (*mock_ready)(void*) = nullptr;
 inline void (*mock_push)(void*, const char*, const char*) = nullptr;
 inline int yg_init(const yg_config* config)
@@ -186,6 +193,7 @@ inline int yg_init(const yg_config* config)
   mock_client_slug = config->game_slug ? config->game_slug : "";
   mock_client_version = config->game_version ? config->game_version : "";
   mock_client_staging = config->staging;
+  mock_client_caps = config->caps ? config->caps : "";
   mock_ready = config->on_ready;
   mock_push = config->on_push;
   return config->host && config->on_ready ? 0 : -1;
@@ -220,8 +228,10 @@ inline long long yg_open_feedback(int kind, const char* draft, void (*)(void*, c
 }
 inline int sign_ins;
 inline void (*sign_in_answer)(void*, const yg_result*) = nullptr;
-inline long long yg_call(const char* type, const char*, double, void (*answer)(void*, const yg_result*), void*)
+inline long long yg_call(const char* type, const char* body, double, void (*answer)(void*, const yg_result*), void*)
 {
+  if (!std::strcmp(type, "mpCode"))
+    mock_code_body = body;
   sign_ins += !std::strcmp(type, "signIn");
   sign_in_answer = answer;
   return 1;
@@ -275,10 +285,14 @@ inline std::string MockValue(const char* json, const char* path)
   std::string input = json ? json : "";
   if (!std::strncmp(path, "cup.", 4) || !std::strncmp(path, "set.", 4) || !std::strncmp(path, "set_result.", 11))
     return MockInside(input, path);
+  if (!std::strcmp(path, "netBroker.version"))
+    path = "version";
   if (!std::strcmp(path, "netBroker.mode"))
     path = "mode";
   if (!std::strncmp(path, "pair.", 5) || !std::strncmp(path, "code.", 5))
     path += 5;
+  if (!std::strcmp(path, "omcMenuModes") || !std::strncmp(path, "omcMenuModes.", 13))
+    return MockInside(input, path);
   std::string key = std::string("\"") + path + "\":";
   auto begin = input.find(key);
   if (begin == input.npos)
@@ -300,7 +314,7 @@ inline int yg_json_bool(const char* json, const char* path, int* out)
 inline long yg_json_count(const char* json, const char* path)
 {
   if (!json) return -1;
-  if (!std::strcmp(path, "cup.games"))
+  if (!std::strcmp(path, "cup.games") || !std::strcmp(path, "omcMenuModes"))
   {
     const auto list = MockInside(json, path);
     if (!list.starts_with('[')) return -1;

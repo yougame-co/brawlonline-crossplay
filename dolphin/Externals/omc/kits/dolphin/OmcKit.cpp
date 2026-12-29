@@ -689,6 +689,11 @@ public:
     }
     LeaveDriver(profile->WhoQuit() == Profile::Quit::There);
   }
+  void SecondPick(std::chrono::seconds time) override
+  {
+    if (drv)
+      omc_session_second_pick(omc_drv_session(drv), static_cast<uint32_t>(time / std::chrono::microseconds(1)));
+  }
 #if OMC_KIT_BO_SKIP_FRAME
   bool SkipGame(uint32_t frame, bool runback) override
   {

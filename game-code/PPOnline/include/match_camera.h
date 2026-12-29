@@ -6,7 +6,7 @@
 // hands over (an invite, a link, a room code) goes through Brawl's own Versus menus and never runs
 // that: a player on Options > Screen > Standard kept their 4:3 camera in it.
 // The steps are here, with nothing of the game, so that the offline room test runs these very lines
-// (Externals/omc/tests/dolphin_find/bo.cpp); online_match.cpp gives them the game's camera.
+// (the adapter's own offline tests); online_match.cpp gives them the game's camera.
 namespace MatchCamera {
     static const float NARROW = 1.5f;   // between 4/3 and 16/9
 

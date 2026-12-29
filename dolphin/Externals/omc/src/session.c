@@ -39,7 +39,7 @@
 #define LOAD_US 120000000u
 #define ACCEPT_GRACE_US 6000000u /* let Orca leave stage select before loading on a deferring host */
 #define PICK_US 90000000u /* host at the start, the guest still picking: SELECT.md "The start wait" */
-#define SECOND_PICK_US 60000000u /* first final pick to the other, independent of cursor changes */
+#define SECOND_PICK_US 60000000u /* first final pick to the other, independent of cursor changes; omc_session_second_pick */
 #define LOBBY_US 180000000u /* both picks to SETUP */
 enum { OUR_PICK = 1, THEIR_PICK = 2, BOTH_PICKS = 3 };
 #define FRAME_PAYS 100000u /* each new frame of theirs takes this off the wait: 10 a second is enough */
@@ -239,6 +239,7 @@ struct omc_session {
   int sel_has, sel_new;
   int proposed; /* OUR_PICK | THEIR_PICK in this lobby */
   uint64_t first_pick;
+  uint32_t second_pick_us;
   int offer_shared, shared;
   int offer_suggest, suggest_agreed, external_pacing;
   uint32_t test_offer, test_end; /* HELLO 20: local offer and agreed frame */
@@ -1800,7 +1801,7 @@ const omc_event* omc_update(omc_session* s, uint64_t now, int* n) {
        * once, keeping the original pick deadline until a real ACCEPT or READY. */
       release_host_setup(s);
     } else if (s->state == S_LOBBY && (s->proposed == OUR_PICK || s->proposed == THEIR_PICK) &&
-               s->now - s->first_pick >= SECOND_PICK_US) {
+               s->now - s->first_pick >= s->second_pick_us) {
       if (s->proposed == OUR_PICK) s->evidence->reason = "pick-timeout";
       omc_leave(s, "picks");
       push_text(s, OMC_LEFT, s->proposed == OUR_PICK ? "pick-timeout" : "picks");
@@ -1910,6 +1911,7 @@ omc_session* omc_session_new_v3(const omc_config* c) {
   if (!s) return NULL;
   if (omc_release_read(s->engine_release, c->engine_release)) return free(s), NULL;
   s->c = *c;
+  s->second_pick_us = SECOND_PICK_US;
   s->c.engine_release = s->c.input_schema = NULL;
   if (c->input_schema) {
     size_t n = strlen(c->input_schema);
@@ -2092,6 +2094,10 @@ int omc_propose(omc_session* s, const void* picks, size_t len) {
   if (send_body(s, T_PROPOSAL, &b)) return 1;
   committed(s, OUR_PICK);
   return 0;
+}
+
+void omc_session_second_pick(omc_session* s, uint32_t us) {
+  if (s && us) s->second_pick_us = us;
 }
 
 void omc_defer_host_setup(omc_session* s) {

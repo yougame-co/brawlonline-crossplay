@@ -1,4 +1,4 @@
-// Directional budgets shared by every link of a run (docs/NATIVE_NET_DIRECT.md, "Caps"). Both a
+// Directional budgets shared by every link of a run. Both a
 // packet token and the packet's charged bytes must be available, or the datagram is dropped
 // (`rate`). Buckets start full. KB = 1024 B.
 #pragma once

@@ -9,6 +9,11 @@
 #include "BrawlOnline/Online/OnlineClient.h"
 #include "OmcKitCup.h"
 
+// Direct sends both connect codes. Only a build made with this switch does that.
+#ifndef YOUGAME_DIRECT
+#define YOUGAME_DIRECT 0
+#endif
+
 namespace OmcKit::PPOM
 {
 struct SharedTarget
@@ -51,7 +56,7 @@ struct SearchRoute
 inline constexpr SearchRoute routes[] = {
     {Online::Matchmaking::Mode::Unranked, 2, "unranked", "omc-0:pplus", true},
     {Online::Matchmaking::Mode::Ranked, 2, "bo3", "omc-0:pplus-bo3", true},
-    {Online::Matchmaking::Mode::Direct, 2, "unranked", "omc-0:pplus", false},
+    {Online::Matchmaking::Mode::Direct, 2, "unranked", "omc-0:pplus", bool(YOUGAME_DIRECT)},
     {Online::Matchmaking::Mode::Teams, 2, "unranked", "omc-0:pplus", false},
     {Online::Matchmaking::Mode::Party, 4, "ffa", "omc-1:pplus-ffa", false},
     {Online::Matchmaking::Mode::Twos, 4, "2v2", "omc-1:pplus-2v2", true},

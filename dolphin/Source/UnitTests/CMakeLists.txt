@@ -14,6 +14,17 @@ add_custom_command(TARGET tests POST_BUILD
 )
 add_dependencies(unittests tests)
 
+# A program of its own: it needs the online code's one account, rooms and search untouched.
+add_executable(yougame_only_test EXCLUDE_FROM_ALL UnitTestsMain.cpp StubHost.cpp
+  Core/Online/YouGameOnlyTest.cpp)
+target_link_libraries(yougame_only_test PRIVATE fmt::fmt gtest::gtest core uicommon)
+if(BO_YOUGAME_ONLY)
+  target_compile_definitions(yougame_only_test PRIVATE BO_YOUGAME_ONLY=1)
+  # The Ranked offer the app makes is a header of the kit.
+  target_include_directories(yougame_only_test PRIVATE $<TARGET_PROPERTY:core,INCLUDE_DIRECTORIES>)
+endif()
+add_test(NAME yougame_only COMMAND yougame_only_test)
+
 macro(add_dolphin_test target)
   add_library(${target} OBJECT ${ARGN})
   target_link_libraries(${target} PUBLIC fmt::fmt gtest::gtest PRIVATE core uicommon)

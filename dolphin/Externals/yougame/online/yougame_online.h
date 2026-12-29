@@ -43,7 +43,8 @@
  *   YG_MATCH_READY    a match: *link_out (an omc_link) and ev->ticket are handed over together, once.
  *                     Pass them to omc_drv_link and omc_drv_ticket. The driver calls link done
  *                     exactly once; that ends the match here too, so no match_over is needed;
- *   YG_MATCH_FAILED   the search ended without a match; ev->text says why.
+ *   YG_MATCH_FAILED   the search ended without a match. Show ev->text. If status().code
+ *                     is "store_unread", offer Retry and start a new Find only on a press.
  * ev->phase and ev->text always hold the current state. The next call wipes the previous ticket.
  * Receipts: a driver without host.receipt writes .receipt files in <data dir>/Receipts; the library uploads
  * and deletes them (data dir: "omc_data_dir" in yougame-native.json, else $OMC_DATA_DIR). */
@@ -56,19 +57,36 @@
  *          {"guest":true} (or "guest": true in yougame-native.json): a guest search of the shared pool, no YouGame
  *          account and no sign-in: POST /api/omc/queue signed by the search's session key, then the same queue,
  *          proposal, accept and go. Needs omc_fingerprint; takes "channel" and "own_mm". A refusal is FAILED at once.
+ *          "own_mm_key" beside "own_mm": copies with the same key may meet each other in unranked searches.
  *   FRIEND {"name":"Ada"}: both players name each other;  ROOM {"room":"abcdef"}: join that room;
  *   INVITE "{}": the app's friend picker (needs the YouGame app).
  *   Guest codes (check yg_online_guest_direct() before showing the button):
  *     find("direct", {"guest":true,"direct":"NAME#123","connect_code":"ME#1"})
  *     find("create_room", {"guest":true,"room_code":"KFQB"}) (the host's own code)
  *     find("room", {"guest":true,"room":"YKFB"}) (or the long code to rejoin).
+ *   A two-player room by code also works with a YouGame sign-in: leave out "guest", or pass "account":"auto"
+ *   (guest fallback only with explicit guest opt-in). status() gives "identity": "library", "app" or "guest".
+ *   A signed-in host can leave "room_code" out ({"guest":false}): the site makes it. Wait for room_welcomed.
+ *   Whoever typed a code gets "room_host":{"name","game"} in status(): show whose room it is.
+ *   "direct" takes a sign-in the same way. The site then uses the account's own code, so "connect_code" only
+ *   matters for a guest. Where an account can't search by code yet, it fails with code "unsupported".
  *   "direct" is the friend's typed code and "connect_code" is the player's own.
+ *   For an account use {"account":"auto","direct":"NAME#123"}. If asked to choose
+ *   a game, repeat with the same code and the selected "opponent_game" id.
  *   Show room codes to the player. Never write them to a log.
  *   Never pass these options to the open queue. A waiting search retries until
- *   cancelled or timed out. status() gives "room_code" to share and "room" to rejoin.
+ *   cancelled, failed or timed out. Use "room" to rejoin. Hosts show "room_code" only when
+ *   "room_welcomed" is true in that same status snapshot. Read it each frame,
+ *   including after a drop. A joining player still sees the code they entered.
  *   "code_shared":true means another host has the same code. A "room_mode" error
  *   can include "room_mode":"2v2" or "ffa". Retry once with that mode and pool. */
 #define YG_MATCH_GUEST_DIRECT 1
+#define YG_MATCH_SIGNED_TEAMS 1
+/* Target "room_ready":true, then room command "room-ready" with team 1 or 0, sets or clears
+ * this seat's START. The lobby then lists "roomReady" ids and "allRoomReady". Without them
+ * the room starts on the host's START alone. */
+#define YG_MATCH_ROOM_READY 1
+#define YG_MATCH_COMPARED 1
 #define YG_MATCH_MODE_DIRECT "direct"
 #define YG_MATCH_MODE_CREATE_ROOM "create_room"
 #define YG_MATCH_MODE_QUEUE "queue"
@@ -83,6 +101,9 @@
 #define YG_MATCH_GUEST_ROOM 1
 /* Find understands "account":"auto" and status() reports the selected "identity". */
 #define YG_MATCH_ACCOUNT_AUTO 1
+/* status() and an mpTicket answer have "account", the account the site gave the seat to: this game's name for it, as in
+ * the app's hello, or "guest". Missing from an older site or app: unknown, never a different account. */
+#define YG_MATCH_TICKET_ACCOUNT 1
 enum { YG_MATCH_NOTHING = 0, YG_MATCH_STATUS = 1, YG_MATCH_READY = 2, YG_MATCH_FAILED = 3 };
 typedef struct yg_match_event {
   int kind;
@@ -239,6 +260,22 @@ static inline void *yg_online_symbol(const char *name) {
 #endif
   { void *symbol = NULL; memcpy(&symbol, &entry, sizeof symbol); return symbol; }
 }
+/* The code of the match whose page the player pressed Play on, to fill in the game's code box.
+ * 1 = copied to out, once. 0 = none, or not yet. Call it after yg_init, while the box is open and
+ * empty, before any Find. It never searches by itself. Starts nothing in a game the YouGame app didn't start.
+ * Show the code to the player only. Never log it. */
+#define YG_MATCH_CUP_CODE 1
+static inline int yg_online_cup_code(char out[13]) {
+  typedef int (*cup_code_fn)(char *);
+  cup_code_fn get_code;
+  void *entry;
+  if (!out) return 0;
+  out[0] = 0;
+  entry = yg_online_symbol("yougame_online_cup_code");
+  if (!entry) return 0;
+  memcpy(&get_code, &entry, sizeof get_code);
+  return get_code(out);
+}
 /* Guest group rooms: opt in with "room_lobby":true on Find. Before take_omc1,
  * status().lobby has revision, host, self and participants (id, port, team,
  * name, ready, away, own_mm). Free-for-all shows teams 0..3 here only. Its signed
@@ -294,6 +331,16 @@ static inline int yg_online_pair_key(char out_hex[65]) {
   memcpy(&key, &entry, sizeof key);
   return key(out_hex);
 }
+/* With compare_before_play, answer the matched status comparison_id once,
+ * before link.done. Pass 1 when compatible, 0 only for a version mismatch. */
+static inline int yg_online_compared(int64_t id, int compatible) {
+  typedef int (*compared_fn)(int64_t, int);
+  compared_fn submit;
+  void *entry = yg_online_symbol("yougame_online_compared");
+  if (!entry) return 0;
+  memcpy(&submit, &entry, sizeof submit);
+  return submit(id, compatible);
+}
 /* Local capability only. The site must also acknowledge the requested mode. */
 static inline int yg_online_guest_direct(void) {
   typedef int (*direct_fn)(void);
@@ -302,6 +349,18 @@ static inline int yg_online_guest_direct(void) {
   if (!entry) return 0;
   memcpy(&direct, &entry, sizeof direct);
   return direct();
+}
+/* Signed private 2v2 by code. Also require a signed app hello with omcNativeRooms:1
+ * and room-2v2 in omcMenuModes. Use one seat per computer, mode "2v2", guest:false,
+ * room_lobby:true and no automatic fallback. Supply room_code on create_room or room
+ * on join. Show a host code only while the same snapshot has room_welcomed:true. */
+static inline int yg_online_signed_teams(void) {
+  typedef int (*teams_fn)(void);
+  teams_fn teams;
+  void *entry = yg_online_symbol("yougame_online_signed_teams");
+  if (!entry) return 0;
+  memcpy(&teams, &entry, sizeof teams);
+  return teams();
 }
 /* Optional C export for games linking the library directly. Returns 0 or 1 without
  * starting a session. A negative request inherits the native configuration. */

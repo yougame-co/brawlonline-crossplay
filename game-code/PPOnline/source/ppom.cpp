@@ -58,7 +58,6 @@ namespace PPOM {
                   __builtin_offsetof(Skins, picsBase) == 0x220 && __builtin_offsetof(Skins, picsWant) == 0x224 &&
                   __builtin_offsetof(Skins, picsHave) == 0x234 &&
                   __builtin_offsetof(Header, skinsOff) == 0x20, "skins");
-    static_assert(sizeof(Special) == 0x40 && __builtin_offsetof(Special, noMaxAura) == 0x2A, "special");
     static_assert(sizeof(LockIn) == 0x0C, "lock-in");
     // (GameBridge.cpp FO_CUP_CODE, CS_CUP_CODE)
     static_assert(__builtin_offsetof(FindOpponent, cupCode) == 0x16 && sizeof(FindOpponent) == 0x30 &&
@@ -66,7 +65,7 @@ namespace PPOM {
     static_assert(sizeof(PortValues) == 0x3C, "port values");
     static_assert(sizeof(Local) == 0x1A4 && sizeof(CssPick) == 4 && __builtin_offsetof(Local, cssPicks) == 0x180 &&
                   __builtin_offsetof(Local, lockAslHigh) == 0x1A0 &&
-                  __builtin_offsetof(Local, crossPlay) == 0x1A2 && __builtin_offsetof(Local, codeReady) == 0x1A3 &&
+                  __builtin_offsetof(Local, crossPlay) == 0x1A2 && __builtin_offsetof(Local, cupCodes) == 0x1A3 &&
                   __builtin_offsetof(Local, ownExtra) == 0x80 &&
                   __builtin_offsetof(Local, ownMore) == 0xF8 &&
                   __builtin_offsetof(Local, aspect) == 0xF4 &&

@@ -82,6 +82,9 @@ void SaveLocked()
 
 bool Resolve(const std::string& host, ENetAddress* address)
 {
+  // This version has no server of its own.
+  if (host.empty())
+    return false;
   // An address needs no DNS and is not worth keeping (staging, the tests).
   if (enet_address_set_host_ip(address, host.c_str()) == 0)
     return true;

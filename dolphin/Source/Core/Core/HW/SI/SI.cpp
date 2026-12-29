@@ -32,7 +32,9 @@
 #include "Core/NetPlayProto.h"
 #include "Core/Rollback/MachineSession.h"
 #include "Core/System.h"
+#ifdef BO_SHARED_POOL
 #include "OmcKitSeat.h"
+#endif
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 
@@ -517,7 +519,9 @@ void SerialInterfaceManager::ChangeDeviceDeterministic(SIDevices device, int cha
 
 void SerialInterfaceManager::UpdateDevices()
 {
+#ifdef BO_SHARED_POOL
   OmcKit::SeatPortsIfAttached();
+#endif
   // Check for device change requests:
   for (int i = 0; i != MAX_SI_CHANNELS; ++i)
   {

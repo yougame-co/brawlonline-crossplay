@@ -61,7 +61,8 @@ namespace AnyoneMenu {
         if (mask == 0x10 && (PPOM::g_block.debug.cfg & PPOM::CFG_WIFI_HOOKS)) {
             u32 lr = (u32)__builtin_return_address(0);
             u32 t = moduleText(MOD_MENU_MAIN);
-            if (t && lr >= t + ANYBODY_ENTER && lr < t + ANYBODY_ENTER_END) return 1;
+            // (A YouGame-only build has one or two modes on WITH ANYONE: Brawl's own two-button layout.)
+            if (t && lr >= t + ANYBODY_ENTER && lr < t + ANYBODY_ENTER_END) return OnlineMenu::youGameOnly() && g_anyonePage ? 0 : 1;
         }
         return s_origFlag(mask);
     }
@@ -85,6 +86,13 @@ namespace AnyoneMenu {
         (void)msg;
         (void)window;
         if (!g_anyonePage) return NULL;
+        if (OnlineMenu::youGameOnly()) {
+            // UNRANKED on BASIC VERSUS's button, RANKED on TEAM BATTLE's
+            if (Online::msbinLineContains(msbin, (int)lineIdx, "quick fight with someone") ||
+                Online::msbinLineContains(msbin, (int)lineIdx, "quick brawl with someone")) return "Play unranked matches.";
+            if (Online::msbinLineContains(msbin, (int)lineIdx, "Form a team with someone")) return "Play ranked matches.";
+            return NULL;
+        }
         if (Online::msbinLineContains(msbin, (int)lineIdx, "someone else fight")) return "Play unranked matches.";
         if (Online::msbinLineContains(msbin, (int)lineIdx, "quick fight with someone") ||
             Online::msbinLineContains(msbin, (int)lineIdx, "quick brawl with someone") ||

@@ -1,6 +1,5 @@
 import AddIcon from "@mui/icons-material/Add";
 import CheckIcon from "@mui/icons-material/Check";
-import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import PlaylistAddIcon from "@mui/icons-material/PlaylistAdd";
 import PlaylistAddCheckIcon from "@mui/icons-material/PlaylistAddCheck";
 import QueueMusicIcon from "@mui/icons-material/QueueMusic";
@@ -17,7 +16,7 @@ import { useState } from "react";
 
 import { MusicMessages as Messages } from "./music_page.messages";
 import styles from "./music_page.module.css";
-import { changeMusic, changePlaylist, freePlaylistName, newPlaylistName, openPlaylist } from "./music_store";
+import { changeMusic, changePlaylist, newPlaylistName, openPlaylist } from "./music_store";
 
 /** How much of what the menu is for a playlist has. */
 type Has = "all" | "some" | "none";
@@ -31,8 +30,6 @@ type Props = {
   has: (p: MusicPlaylist) => Has;
   onSet: (p: MusicPlaylist, on: boolean) => void;
   onCreate: (name: string) => void;
-  /** Makes one of the songs that are there. */
-  onCopy?: () => void;
   onClose: () => void;
 };
 
@@ -49,7 +46,7 @@ const PlaylistMenu = ({ anchor, onClose, ...rest }: Props) => (
   </Popover>
 );
 
-const Playlists = ({ playlists, has, onSet, onCreate, onCopy }: Omit<Props, "anchor" | "onClose">) => {
+const Playlists = ({ playlists, has, onSet, onCreate }: Omit<Props, "anchor" | "onClose">) => {
   const [search, setSearch] = useState("");
   // (Without any there is only one thing to do here.)
   const [name, setName] = useState<string | null>(playlists.length === 0 ? newPlaylistName(playlists) : null);
@@ -94,12 +91,6 @@ const Playlists = ({ playlists, has, onSet, onCreate, onCopy }: Omit<Props, "anc
             ),
           }}
         />
-      )}
-      {onCopy && (
-        <button type="button" className={styles.menuNew} onClick={onCopy}>
-          <ContentCopyIcon fontSize="small" />
-          {Messages.copyToPlaylist()}
-        </button>
       )}
       {playlists.length >= MANY && (
         <TextField
@@ -160,16 +151,10 @@ export const SongPlaylists = ({ state, song }: { state: MusicState; song: MusicS
   );
 };
 
-type StageProps = {
-  state: MusicState;
-  lists: string[];
-  /** The open stage's songs, and the name of a playlist of them. */
-  copy?: { name: string; songs: string[] };
-  onOpen?: (open: boolean) => void;
-};
+type StageProps = { state: MusicState; lists: string[]; onOpen?: (open: boolean) => void };
 
 /** The playlists on `lists`: those of the ticked stages, or of the open one. */
-export const StagePlaylists = ({ state, lists, copy, onOpen }: StageProps) => {
+export const StagePlaylists = ({ state, lists, onOpen }: StageProps) => {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const open = (at: HTMLElement | null) => {
     setAnchor(at);
@@ -202,18 +187,6 @@ export const StagePlaylists = ({ state, lists, copy, onOpen }: StageProps) => {
             openPlaylist(made.id);
           }
         }}
-        onCopy={
-          copy && copy.songs.length > 0
-            ? async () => {
-                const name = freePlaylistName(state.playlists, copy.name);
-                const made = await changePlaylist({ op: "create", name, songs: copy.songs });
-                if (made) {
-                  // (To its page, where it can be renamed. The stage keeps its songs as they are.)
-                  openPlaylist(made.id);
-                }
-              }
-            : undefined
-        }
         onClose={() => open(null)}
       />
     </>

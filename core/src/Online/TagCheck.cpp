@@ -141,7 +141,7 @@ bool MayShow(const std::u16string& tag)
       return e.verdict == Verdict::Shown || e.verdict == Verdict::Failed;
     }
   }
-  if (!Client::GetUser().IsLoggedIn())
+  if (!Client::GetUser().IsLoggedIn() || Config::GetAccountsUrl().empty())
     return true;
   std::lock_guard lk(s_mutex);
   if (s_tags.try_emplace(tag).second)

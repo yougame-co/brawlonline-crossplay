@@ -74,7 +74,7 @@ typedef struct {
   int host;               /* exactly one side is the host */
   const void* secret;     /* random, 10 bytes or more, shared by both sides, for this session only */
   size_t secret_len;
-  const char* profile;    /* "brawl-pplus@0" */
+  const char* profile;    /* "examplegame@0" */
   const char* build;      /* shown and logged, never compared */
   const char* name;       /* the player's, may be NULL: then $OMC_PLAYER_NAME (omc-client sets it), else "Player" */
   const void* token;      /* opaque, handed to the other side as is. May be NULL */
@@ -89,12 +89,12 @@ typedef struct {
   void* ctx;
   /* The rules of the agreed mode: not 0 = this match is refused. Asked on both sides for the setup record
    * (setup = NULL), then for the complete one (setup = the first). ports: every playing port. NULL
-   * accepts anything a host sends. Brawl P+: omc_bpp0_check. */
+   * accepts anything a host sends. Example: omc_bpp0_check. */
   int (*check)(const char* mode, const void* record, size_t len, const void* setup, size_t setup_len,
                uint8_t ports);
   /* Makes one port's input for one frame safe to give to the game. Called on yours before it is sent, and
    * on theirs when it arrives: their build may have been changed. The same input must always come out the
-   * same, and an input already cleaned unchanged. NULL: the game takes any bytes. Brawl P+: omc_bpp0_clean. */
+   * same, and an input already cleaned unchanged. NULL: the game takes any bytes. Example: omc_bpp0_clean. */
   void (*clean)(uint8_t* input);
   /* How long to wait for the other side's first packet, in microseconds. 0 = for ever, right for a code
    * given to a friend. Nonzero values below OMC_MEET_US (60 s) are raised to that minimum
@@ -149,7 +149,7 @@ typedef struct {
   omc_config base;
   uint32_t suggest; /* 0 or 1 */
   /* 1 for a host already trimming its frame rate from frames_ahead.
-   * Keep Orca's two-frame emergency wait. Mutually exclusive with base.pacing. */
+   * Keep the original client’s two-frame emergency wait. Mutually exclusive with base.pacing. */
   uint32_t external_pacing;
 } omc_config_omc0_v4;
 size_t omc_sizeof_config_omc0_v4(void);
